@@ -82,7 +82,15 @@ Start-Process '.\wdb-server-0.1.0-windows-x64-external-node-with-ffmpeg-Developm
 
 通过 Windows“已安装的应用”卸载，或运行安装目录内 `unins000.exe`。卸载移除 WDB 服务、助手、规则、安装器拥有的文件和登记，默认保留业务数据；不删除外部 Node。重新安装可复用记住的授权。
 
-诊断日志：`C:\ProgramData\WdbInstaller\installer.log`；服务/助手日志仍在 WDB 数据目录。一次性实机矩阵脚本 `scripts/validate-release-windows.ps1` 会安装、切换、卸载并重装 WDB，需在开发机管理员环境执行，且从独立 PowerShell/任务计划程序启动，不能直接在将被重启的 WDB shell 内运行。
+### 修复与故障定位
+
+安装日志位于 `C:\ProgramData\WdbInstaller\installer.log`，服务启动日志位于 `C:\ProgramData\wdb\logs\service-host.log`。回滚完成只表示安装事务已回退，恢复后还需用已配对的 CLI 执行 `info` 和 `desktop status`。
+
+- 启动时保留损坏的 `config.json.corrupt-*`，优先使用同目录的 `config.last-good.json`。旧版本缺少备份时，尝试从原配置、服务启动日志或审计记录恢复设备 ID，其他字段使用默认值。无法找回 ID 时才生成新 ID，客户端可能需要重新确认设备身份。不要删除整个数据目录。
+- 无法解析的单个任务记录保留在原处并跳过，不自动重放。配对库、TLS 身份、网络访问范围异常时，应从可信备份恢复对应文件。安装器不会通过清空授权或扩大访问范围来修复。
+- 升级按 `installation.json` 中的实际端口检查，首次安装默认使用服务 18766 和桌面助手 18767。冲突时根据提示核对占用进程和 PID，释放冲突端口后重试。安装器不会终止第三方进程或自动更改端口。安装期间若端口被抢占，提交时会重新检查并触发回滚。
+
+一次性实机矩阵脚本 `scripts/validate-release-windows.ps1` 会安装、切换、卸载并重装 WDB，需在开发机管理员环境执行，且从独立 PowerShell/任务计划程序启动，不能直接在将被重启的 WDB shell 内运行。
 
 ## 人工签名续跑
 

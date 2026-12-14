@@ -31,12 +31,13 @@ test('legacy zero-filled config -> original pinned CLI and installer HTTPS check
   if(i){fs.unlinkSync(path.join(dir,'logs/service-host.log'));fs.writeFileSync(file,'{');}
   const bridge=new Bridge({dataDir:dir});
   try{
-   await bridge.listen(0);
-   const port=bridge.server.address().port,url='https://127.0.0.1:'+port;
+   const host=i?'127.0.0.2':'127.0.0.1';
+   await bridge.listen(0,host);
+   const port=bridge.server.address().port,url='https://'+host+':'+port;
    assert.equal(bridge.config.deviceId,id);
    atomic(path.join(dir,'client','devices.json'),{version:1,devices:[{url,deviceId:id,clientId,token,fingerprint,connected:true}]});
    const run=async args=>JSON.parse((await exec(process.execPath,args,{windowsHide:true,timeout:15000})).stdout);
-   const health=await run([path.resolve(__dirname,'../scripts/installer-health.js'),dir,port,0]);
+   const health=await run([path.resolve(__dirname,'../scripts/installer-health.js'),dir,port,0,host]);
    assert.equal(health.https,'pinned-authentication-required');
    const info=await run([path.resolve(__dirname,'../src/cli.js'),'--config',path.join(dir,'client'),'--device',id,'info','--json','--reconnect-timeout','0']);
    assert.equal(info.data.deviceId,id);

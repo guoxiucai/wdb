@@ -60,22 +60,15 @@ function Preflight {
  $script:RuntimeMode=$info.runtimeMode
  if(!$DesktopUser){throw 'Specify the actual desktop account using /DESKTOPUSER="DOMAIN\User" or -DesktopUser. It is never inferred from the elevated installer identity.'}
  $null=(New-Object Security.Principal.NTAccount($DesktopUser)).Translate([Security.Principal.SecurityIdentifier])
- if($Port -lt 1024 -or $Port -gt 65535 -or $HelperPort -lt 1024 -or $HelperPort -gt 65535 -or $Port -eq $HelperPort){throw 'Invalid or conflicting service/helper ports'}
+ $endpoints=Get-WdbInstallEndpoints -DataDirectory $DataDirectory -ListenAddress $ListenAddress -Port $Port -HelperPort $HelperPort
+ $script:Port=$endpoints.Port
+ $script:HelperPort=$endpoints.HelperPort
+ $script:ListenAddress=$endpoints.ListenAddress
  $existing=Get-CimInstance Win32_Service -Filter "Name='WdbService'"
  if($existing -and !$existing.PathName.StartsWith('"'+(Join-Path $InstallDirectory 'native\WdbServiceHost.exe')+'"',[StringComparison]::OrdinalIgnoreCase)){throw 'Existing WdbService belongs to a different installation; refusing to overwrite it.'}
- # Some Windows 11 builds report listener State=0 and transient PID-0 rows
- # through the State=Listen filter after heavy loopback traffic. Query the two
- # ports directly and identify unconnected local endpoints by their wildcard
- # remote endpoint. Include bound sockets; still verify every real owner below.
- foreach($listener in @(Get-NetTCPConnection -LocalPort @($Port,$HelperPort) -ErrorAction SilentlyContinue | Where-Object {$_.RemotePort -eq 0 -and $_.RemoteAddress -in @('0.0.0.0','::')})){
-  $process=Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)"
-  if(!$process -or $process.CommandLine -notlike "*$InstallDirectory\src\*" -or $process.CommandLine -notlike "*$DataDirectory*"){throw "Port $($listener.LocalPort) is already in use by another process"}
- }
+ Assert-WdbPorts -InstallDirectory $InstallDirectory -DataDirectory $DataDirectory @endpoints -AllowInstalled
+ Assert-WdbPersistentData -DataDirectory $DataDirectory
  $script:runtime=Resolve-WdbNode -RuntimeMode $script:RuntimeMode -InstallDirectory $SourceDirectory -NodePath $NodePath -BuildPayload:($script:RuntimeMode -eq 'with-node')
- $oldFile=Join-Path $DataDirectory 'installation.json'
- if(Test-Path -LiteralPath $oldFile){$previous=Get-Content -LiteralPath $oldFile -Raw | ConvertFrom-Json;if(!$ListenAddress){$script:ListenAddress=$previous.listenAddress};$script:Port=[int]$previous.port;$script:HelperPort=[int]$previous.helperPort}
- if(!$ListenAddress){$script:ListenAddress='0.0.0.0'}
- $parsed=$null;if(![Net.IPAddress]::TryParse($script:ListenAddress,[ref]$parsed)){throw 'ListenAddress must be a numeric IP address'}
  $required=([int64]((Get-WdbPayloadFiles $SourceDirectory | Measure-Object Length -Sum).Sum)*3)+100MB
  $drive=Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f [IO.Path]::GetPathRoot($InstallDirectory).TrimEnd('\'))
  if($drive.FreeSpace -lt $required){throw "Insufficient disk space; require $required bytes for staging and rollback"}
@@ -117,6 +110,7 @@ function Commit-Install {
  # Check only manifest-listed files here: obsolete files are retained until the
  # new service is healthy, then removed according to the previous owned list.
  foreach($line in Get-Content -LiteralPath (Join-Path $InstallDirectory 'PAYLOAD-SHA256SUMS.txt')){if($line -match '^([a-f0-9]{64})  (.+)$'){$file=[IO.Path]::GetFullPath((Join-Path $InstallDirectory $matches[2]));if(!$file.StartsWith($InstallDirectory+'\',[StringComparison]::OrdinalIgnoreCase) -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $matches[1]){throw 'Installed payload integrity mismatch'}}}
+ Assert-WdbPorts -InstallDirectory $InstallDirectory -DataDirectory $DataDirectory -ListenAddress $state.listenAddress -Port $state.port -HelperPort $state.helperPort
  $runtime=Resolve-WdbNode -RuntimeMode $state.runtimeMode -InstallDirectory $InstallDirectory -NodePath $state.nodePath
  & (Join-Path $InstallDirectory 'scripts\register-service.ps1') -InstallDirectory $InstallDirectory -DataDirectory $DataDirectory -DesktopUser $state.desktopUser -Port $state.port -HelperPort $state.helperPort -ListenAddress $state.listenAddress -Runtime $runtime
  $entry=Join-Path $InstallDirectory 'bin'
@@ -170,4 +164,9 @@ try {
   'Uninstall' {Stop-Wdb;& (Join-Path $PSScriptRoot 'uninstall-service.ps1') -DataDirectory $DataDirectory;Update-WdbMachinePath (Join-Path $InstallDirectory 'bin') -Remove}
  }
  [IO.File]::AppendAllText($installerLog,([DateTime]::UtcNow.ToString('o')+" $Action succeeded`r`n"))
-} catch { $message="WDB installer ${Action}: $($_.Exception.Message)";[IO.File]::AppendAllText($installerLog,([DateTime]::UtcNow.ToString('o')+' '+$message+"`r`n"+$_.ScriptStackTrace+"`r`n"));Write-Error $message -ErrorAction Continue;exit 1 }
+} catch { $message="WDB installer ${Action}: $($_.Exception.Message)";[IO.File]::AppendAllText($installerLog,([DateTime]::UtcNow.ToString('o')+' '+$message+"`r`n"+$_.ScriptStackTrace+"`r`n"));
+ if($Action -in @('Preflight','Begin') -and $_.Exception.Message -match '^(WDB (server|helper) TCP port|Cannot bind WDB TCP endpoint|Invalid or conflicting service/helper ports|Invalid installation.json|Invalid WDB)'){
+  [IO.File]::WriteAllText((Join-Path $transactionRoot 'preflight-error.txt'),$_.Exception.Message,[Text.Encoding]::Unicode)
+  exit 12
+ }
+ Write-Error $message -ErrorAction Continue;exit 1 }
