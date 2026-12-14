@@ -98,6 +98,12 @@ function Begin-Install {
  Save-State $state
  try{
   Stop-Wdb
+  # Keep the pre-0.1.3 configuration outside the program backup. It must
+  # never be copied into Program Files or interpreted as a payload file.
+  $configFile=Join-Path $DataDirectory 'config.json'
+  if((Test-Path -LiteralPath $configFile -PathType Leaf) -and !(Test-Path -LiteralPath (Join-Path $DataDirectory 'identity.json'))){
+   Copy-Item -LiteralPath $configFile -Destination ($backup+'.config')
+  }
   if(Test-Path -LiteralPath $InstallDirectory){
    foreach($file in Get-WdbPayloadFiles $InstallDirectory){$relative=$file.FullName.Substring($InstallDirectory.Length+1);$dest=Join-Path $backup $relative;New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null;Copy-Item -LiteralPath $file.FullName -Destination $dest -Force}
    $oldManifest=Join-Path $InstallDirectory 'PAYLOAD-SHA256SUMS.txt';if(Test-Path -LiteralPath $oldManifest){Copy-Item -LiteralPath $oldManifest -Destination $backup}
@@ -141,6 +147,9 @@ function Rollback-Install {
   foreach($file in Get-ChildItem -LiteralPath $state.backup -Recurse -File){$relative=$file.FullName.Substring($state.backup.Length+1);$dest=Join-Path $InstallDirectory $relative;if((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-FileHash -LiteralPath $file.FullName).Hash -eq (Get-FileHash -LiteralPath $dest).Hash){continue};New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null;Copy-Item -LiteralPath $file.FullName -Destination $dest -Force}
  }
  if($state.oldInstallation){[IO.File]::WriteAllText((Join-Path $DataDirectory 'installation.json'),$state.oldInstallation,(New-Object Text.UTF8Encoding($false)))}
+ if($state.oldService -and (Test-Path -LiteralPath ($state.backup+'.config') -PathType Leaf)){
+  Copy-Item -LiteralPath ($state.backup+'.config') -Destination (Join-Path $DataDirectory 'config.json') -Force
+ }
  if($state.oldService){Set-WdbServiceConfiguration -BinaryPath $state.oldService.binary;if($state.oldService.running){Start-Service WdbService}}
  elseif(Get-Service WdbService -ErrorAction SilentlyContinue){& sc.exe delete WdbService | Out-Null}
  if($state.oldHelper){Register-ScheduledTask -TaskName WdbDesktopHelper -Xml $state.oldHelper -Force | Out-Null;Start-ScheduledTask -TaskName WdbDesktopHelper}

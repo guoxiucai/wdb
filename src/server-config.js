@@ -9,14 +9,31 @@ function validId(value){
  return typeof id==='string' && /^[a-f0-9]{16}$/.test(id) ? id : null;
 }
 
-// Missing and malformed files are recoverable. Never treat an I/O error as data loss.
+// Only JSON errors are recoverable here. Permission and storage failures propagate.
 function candidate(file){
  let value;
  try{value=read(file,undefined);}catch(e){if(!(e instanceof SyntaxError))throw e;value=null;}
+ const object=value!==null && typeof value==='object' && !Array.isArray(value);
  const id=validId(value?.deviceId);
- const valid=id && Object.keys(defaults).every(k=>!(k in value) || (Number.isSafeInteger(value[k]) && value[k]>0))
+ const valid=object && (!('deviceId' in value) || !!id)
+  && Object.keys(defaults).every(k=>!(k in value) || (Number.isSafeInteger(value[k]) && value[k]>0))
   && (!('helperPort' in value) || (value.helperPort>=1024 && value.helperPort<=65535));
- return {value,id,valid};
+ return {file,value,id,valid};
+}
+
+function archive(entry,reason){
+ fs.renameSync(entry.file,entry.file+'.'+reason+'-'+crypto.randomUUID());
+ if(reason==='corrupt')console.warn('WDB_CONFIG_RECOVERED: archived invalid '+path.basename(entry.file));
+}
+
+function persist(entry,value){
+ if(JSON.stringify(entry.value)===JSON.stringify(value))return;
+ if(entry.value!==undefined){
+  if(!entry.valid)archive(entry,'corrupt');
+  else if(entry.id && !value?.deviceId)archive(entry,'legacy');
+  else if(value===undefined)fs.unlinkSync(entry.file);
+ }
+ if(value!==undefined)atomic(entry.file,value,{flush:true});
 }
 
 function historicalId(dir){
@@ -40,18 +57,34 @@ function historicalId(dir){
 }
 
 function loadConfig(dir){
- const file=path.join(dir,'config.json'),backup=path.join(dir,'config.last-good.json');
- const primary=candidate(file),saved=candidate(backup);
- const id=primary.id || saved.id || historicalId(dir) || newDeviceId();
- const source=primary.valid?primary.value:saved.valid && saved.id===id?saved.value:defaults;
- const config={...defaults,...source,deviceId:id};
- if(source.deviceId && source.deviceId!==id)config.legacyDeviceId=source.deviceId;
- if(!primary.valid && primary.value!==undefined){
-  fs.copyFileSync(file,file+'.corrupt-'+crypto.randomUUID(),fs.constants.COPYFILE_EXCL);
-  console.warn('WDB_CONFIG_RECOVERED: archived invalid config.json; restored '+(source===defaults?'defaults':'backup'));
+ const entry=name=>candidate(path.join(dir,name));
+ const identity=entry('identity.json'),mirror=entry('identity.last-good.json');
+ const primary=entry('config.json'),saved=entry('config.last-good.json');
+ const source=[identity,mirror,primary,saved].find(item=>item.id);
+ const deviceId=source?.id || historicalId(dir) || newDeviceId();
+ const record={deviceId};
+ const legacy=source?.value.legacyDeviceId || source?.value.deviceId;
+ if(legacy && legacy!==deviceId && validId(legacy)===deviceId)record.legacyDeviceId=legacy;
+ // Commit identity before removing any reference to it from a legacy file.
+ for(const item of [mirror,identity]){
+  if(item.value!==undefined && !item.id)item.valid=false;
+  persist(item,record);
  }
- if(!saved.valid || JSON.stringify(saved.value)!==JSON.stringify(config))atomic(backup,config,{flush:true});
- if(!primary.valid || JSON.stringify(primary.value)!==JSON.stringify(config))atomic(file,config,{flush:true});
+
+ const settings=primary.valid?primary.value:saved.valid?saved.value:{};
+ const overrides={};
+ for(const [key,fallback] of Object.entries(defaults)){
+  if(Object.hasOwn(settings,key) && settings[key]!==fallback)overrides[key]=settings[key];
+ }
+ // Preserve unknown future settings without applying them to this server.
+ for(const key of Object.keys(settings)){
+  if(!Object.hasOwn(defaults,key) && !['deviceId','legacyDeviceId','__proto__'].includes(key))overrides[key]=settings[key];
+ }
+ const sparse=Object.keys(overrides).length?overrides:undefined;
+ persist(saved,sparse);
+ persist(primary,sparse);
+ const config={...defaults,...record};
+ for(const key of Object.keys(defaults))if(Object.hasOwn(overrides,key))config[key]=overrides[key];
  return config;
 }
 module.exports={loadConfig};

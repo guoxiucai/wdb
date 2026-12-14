@@ -70,7 +70,7 @@ test('legacy audit fallback, missing history, I/O failures and damaged clients',
  const dir=fixture(t),file=path.join(dir,'config.json');
  fs.writeFileSync(path.join(dir,'audit.jsonl'),'{"deviceId":"0123456789abcdef"}\n{');
  assert.equal(loadConfig(dir).deviceId,'0123456789abcdef');
- fs.unlinkSync(file);
+ assert.equal(fs.existsSync(file),false);
  fs.mkdirSync(file);
  assert.throws(()=>loadConfig(dir),{code:'EISDIR'});
  const fresh=fixture(t);
@@ -80,4 +80,38 @@ test('legacy audit fallback, missing history, I/O failures and damaged clients',
  fs.writeFileSync(path.join(fresh,'clients.json'),'{');
  assert.throws(()=>new Bridge({dataDir:fresh}),SyntaxError);
  assert.equal(fs.readFileSync(path.join(fresh,'clients.json'),'utf8'),'{');
+});
+
+test('default-only legacy config migrates once; identity survives both settings and identity corruption',t=>{
+ const dir=fixture(t),p=name=>path.join(dir,name);
+ const id='0123456789abcdef';
+ atomic(p('config.json'),{deviceId:id,retentionHours:24,maxArtifactBytes:10737418240,maxOutputBytes:1048576,helperPort:18767});
+ assert.equal(loadConfig(dir).deviceId,id);
+ assert.equal(fs.existsSync(p('config.json')),false);
+ assert.equal(fs.existsSync(p('config.last-good.json')),false);
+ assert.deepEqual(JSON.parse(fs.readFileSync(p('identity.json'))),{deviceId:id});
+ fs.utimesSync(p('identity.json'),100,100);
+ atomic(p('config.json'),{deviceId:'1111222233334444',retentionHours:36,helperPort:18767});
+ const custom=loadConfig(dir);
+ assert.equal(custom.deviceId,id);
+ assert.equal(fs.statSync(p('identity.json')).mtimeMs,100000);
+ assert.deepEqual(JSON.parse(fs.readFileSync(p('config.json'))),{retentionHours:36});
+ fs.writeFileSync(p('identity.json'),Buffer.alloc(147));
+ fs.writeFileSync(p('config.json'),'{');
+ assert.deepEqual(loadConfig(dir),custom);
+ atomic(p('config.json'),{});
+ assert.equal(loadConfig(dir).retentionHours,24);
+ assert.equal(fs.existsSync(p('config.json')),false);
+ assert.equal(fs.existsSync(p('config.last-good.json')),false);
+ assert.equal(loadConfig(dir).deviceId,id);
+});
+
+test('fresh server creates only identity and mirror, overrides never replace identity',t=>{
+ const dir=fixture(t),first=loadConfig(dir);
+ assert.deepEqual(fs.readdirSync(dir).sort(),['identity.json','identity.last-good.json']);
+ atomic(path.join(dir,'config.json'),{maxOutputBytes:4096});
+ assert.deepEqual(loadConfig(dir),{...first,maxOutputBytes:4096});
+ fs.unlinkSync(path.join(dir,'config.json'));
+ fs.unlinkSync(path.join(dir,'config.last-good.json'));
+ assert.deepEqual(loadConfig(dir),first);
 });

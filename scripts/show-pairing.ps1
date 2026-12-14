@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param([string]$DataDirectory = "$env:ProgramData\wdb", [switch]$RevealCode)
 $ErrorActionPreference = 'Stop'
-$config = Get-Content -LiteralPath (Join-Path $DataDirectory 'config.json') -Raw | ConvertFrom-Json
+ $identityFile=Join-Path $DataDirectory 'identity.json'
+ if(!(Test-Path -LiteralPath $identityFile)){$identityFile=Join-Path $DataDirectory 'config.json'}
+ $config=Get-Content -LiteralPath $identityFile -Raw | ConvertFrom-Json
 $installation = Get-Content -LiteralPath (Join-Path $DataDirectory 'installation.json') -Raw | ConvertFrom-Json
 $result = [ordered]@{
     hostname = $env:COMPUTERNAME

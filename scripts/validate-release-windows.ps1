@@ -24,7 +24,9 @@ function Install-Exe([string]$Mode,[string]$Label,[string]$NodePath='',[switch]$
 }
 function Identity-Snapshot {
  $data="$env:ProgramData\wdb"
- $config=Get-Content -LiteralPath (Join-Path $data 'config.json') -Raw | ConvertFrom-Json
+ $identityFile=Join-Path $data 'identity.json'
+ if(!(Test-Path -LiteralPath $identityFile)){$identityFile=Join-Path $data 'config.json'}
+ $config=Get-Content -LiteralPath $identityFile -Raw | ConvertFrom-Json
  $clients=Get-Content -LiteralPath (Join-Path $data 'clients.json') -Raw | ConvertFrom-Json
  @{deviceId=$config.deviceId;tls=(Get-FileHash -LiteralPath (Join-Path $data 'tls.pfx')).Hash;clients=$clients}
 }
