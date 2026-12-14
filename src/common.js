@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 function argv(args = process.argv.slice(2)) { const out = {}; for (let i=0;i<args.length;i++) if(args[i].startsWith('--')) out[args[i].slice(2)] = args[i+1] && !args[i+1].startsWith('--') ? args[++i] : true; return out; }
 function fail(code, message, statusCode = 400) { return Object.assign(new Error(message), {code,statusCode}); }
-function atomic(file, value) { fs.mkdirSync(path.dirname(file), {recursive:true}); const temp=file+'.'+crypto.randomUUID()+'.tmp'; fs.writeFileSync(temp,JSON.stringify(value,null,2),{mode:0o600}); fs.renameSync(temp,file); }
+function atomic(file, value, {flush=false}={}) { fs.mkdirSync(path.dirname(file), {recursive:true}); const temp=file+'.'+crypto.randomUUID()+'.tmp'; fs.writeFileSync(temp,JSON.stringify(value,null,2),{mode:0o600,flush}); fs.renameSync(temp,file); }
 function read(file, fallback) { try { return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')); } catch(e) { if(e.code==='ENOENT') return fallback; throw e; } }
 function sha(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
 async function hashFile(file) { const h=crypto.createHash('sha256'); for await (const chunk of fs.createReadStream(file)) h.update(chunk); return h.digest('hex'); }
