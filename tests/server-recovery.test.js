@@ -16,6 +16,10 @@ function fixture(t){
 
 test('legacy zero-filled config -> original pinned CLI and installer HTTPS check -> restart from backup',async t=>{
  const dir=fixture(t),file=path.join(dir,'config.json'),id='0123456789abcdef';
+ // Isolate the optional helper probe from any installed desktop service.
+ const stub=require('node:http').createServer((req,res)=>{req.resume();res.writeHead(503);res.end('{}');});
+ await new Promise((resolve,reject)=>stub.once('error',reject).listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>stub.close(resolve)));
  for(const name of ['tls.pfx','tls-password','fingerprint','helper-secret','pairing-code']){
   fs.copyFileSync(path.join(__dirname,'../.runtime/server',name),path.join(dir,name));
  }
@@ -37,7 +41,7 @@ test('legacy zero-filled config -> original pinned CLI and installer HTTPS check
    assert.equal(bridge.config.deviceId,id);
    atomic(path.join(dir,'client','devices.json'),{version:1,devices:[{url,deviceId:id,clientId,token,fingerprint,connected:true}]});
    const run=async args=>JSON.parse((await exec(process.execPath,args,{windowsHide:true,timeout:15000})).stdout);
-   const health=await run([path.resolve(__dirname,'../scripts/installer-health.js'),dir,port,0,host]);
+   const health=await run([path.resolve(__dirname,'../scripts/installer-health.js'),dir,port,stub.address().port,host]);
    assert.equal(health.https,'pinned-authentication-required');
    const info=await run([path.resolve(__dirname,'../src/cli.js'),'--config',path.join(dir,'client'),'--device',id,'info','--json','--reconnect-timeout','0']);
    assert.equal(info.data.deviceId,id);
