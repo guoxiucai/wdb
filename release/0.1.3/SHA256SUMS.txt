@@ -1,0 +1,4 @@
+8779345e72c40324d0b98ab71d8441bb72ce962726706c04d630ffe8d6740a60  wdb-server-0.1.3-windows-x64-external-node-no-ffmpeg-setup.exe
+773c27e9fa5616dedcf5f91a1b9630b9fbe6b8406c55156ea08af82418ecf182  wdb-server-0.1.3-windows-x64-external-node-with-ffmpeg-setup.exe
+d4beff20dd39649980546e7333c513b5be0ab8a9d95b281d7792b182a7693290  wdb-server-0.1.3-windows-x64-with-node-no-ffmpeg-setup.exe
+61c1bd0b61d56aee27826b0bae07e82282f6cbc599e193df0657785ba68d8641  wdb-server-0.1.3-windows-x64-with-node-with-ffmpeg-setup.exe

@@ -2,7 +2,8 @@
 require('./runtime-guard').checkRuntime();
 const https=require('node:https');const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');const os=require('node:os');const {Transform}=require('node:stream');const {pipeline}=require('node:stream/promises');
 const {ROOT,argv,fail,atomic,read,sha,hashFile,equal,body,envelope,send}=require('./common');const {runOperation,executionIdentity}=require('./operations');
-const {newDeviceId,normalizeDeviceId}=require('./device-id');
+const {normalizeDeviceId}=require('./device-id');
+const {loadConfig}=require('./server-config');
 const {requestApproval,clientName,TEMPORARY_IDLE_MS}=require('./pairing');
 const {TaskEvents}=require('./task-events');
 const {ServerStreams}=require('./server-streams');
@@ -12,17 +13,26 @@ const VERSION=require('../package.json').version;
 class Bridge {
  constructor(options={}){
   this.dir=path.resolve(options.dataDir||path.join(__dirname,'../.runtime/server'));fs.mkdirSync(path.join(this.dir,'tasks'),{recursive:true});
-  this.options=options;this.config=read(path.join(this.dir,'config.json'),{deviceId:newDeviceId(),retentionHours:24,maxArtifactBytes:10*1024**3,maxOutputBytes:1024**2,helperPort:18767});
-  const deviceId=normalizeDeviceId(this.config.deviceId);if(deviceId!==this.config.deviceId){this.config.legacyDeviceId=this.config.deviceId;this.config.deviceId=deviceId;}
-  if(!/^[a-f0-9]{16}$/.test(this.config.deviceId))throw fail('INVALID_DEVICE_ID','Stored device ID must be a 16-character hexadecimal ID or a legacy UUID');
-  atomic(path.join(this.dir,'config.json'),this.config);
+  this.options=options;this.config=loadConfig(this.dir);
   const installation=read(path.join(this.dir,'installation.json'),{});this.config.helperPort=options.helperPort||installation.helperPort||this.config.helperPort;
   this.helperSecret=fs.readFileSync(path.join(this.dir,'helper-secret'),'utf8').trim();
   this.clients=read(path.join(this.dir,'clients.json'),[]);this.tasks=new Map();this.active=new Map();this.leases=new Map();this.pairAttempts=new Map();this.uploads=new Set();this.clientSockets=new Map();
   this.temporaryClients=new Map();this.taskEvents=new TaskEvents();
   this.forwarding=new ForwardServer();
   this.streams=new ServerStreams({deviceId:this.config.deviceId,authorize:req=>{const c=req.owner||this.identify(req);if(c.revokedAt||!this.clients.includes(c))throw fail('UNAUTHORIZED','Client was revoked',401);if(!this.isApproved(c))throw fail('PAIRING_REQUIRED','Client authorization expired',401);return c;},renew:c=>{if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());},audit:event=>this.audit(event),factories:options.streamFactories||{...this.forwarding.factories(),shell:shellFactory({helperPort:this.config.helperPort,helperSecret:this.helperSecret,deviceId:this.config.deviceId,desktopUser:installation.desktopUser})}});
-  for(const f of fs.readdirSync(path.join(this.dir,'tasks'),{withFileTypes:true})){if(!f.isDirectory())continue;const t=read(path.join(this.dir,'tasks',f.name,'task.json'),null);if(!t)continue;if(['accepted','running'].includes(t.status)){if(t.op?.startsWith('input.')||t.op==='record.start')fs.writeFileSync(path.join(this.dir,'tasks',f.name,'cancel'),'SERVICE_RESTARTED');t.status='unknown';t.error={code:'SERVICE_RESTARTED',message:'Service restarted; prior operation outcome cannot be confirmed'};t.endedAt=new Date().toISOString();}this.tasks.set(t.id,t);this.save(t);}
+  for(const f of fs.readdirSync(path.join(this.dir,'tasks'),{withFileTypes:true})){if(!f.isDirectory())continue;
+   let t;
+   try{t=read(path.join(this.dir,'tasks',f.name,'task.json'),null);}
+   catch(e){if(!(e instanceof SyntaxError))throw e;console.warn('WDB_TASK_INVALID: skipped malformed task.json');continue;}
+   if(!t || t.id!==f.name || typeof t.status!=='string' || typeof t.op!=='string')continue;
+   const interrupted=['accepted','running'].includes(t.status);
+   if(interrupted){
+    if(t.op.startsWith('input.')||t.op==='record.start')fs.writeFileSync(path.join(this.dir,'tasks',f.name,'cancel'),'SERVICE_RESTARTED');
+    t.status='unknown';t.error={code:'SERVICE_RESTARTED',message:'Service restarted; prior operation outcome cannot be confirmed'};t.endedAt=new Date().toISOString();
+   }
+   this.tasks.set(t.id,t);
+   if(interrupted || normalizeDeviceId(t.deviceId)!==t.deviceId)this.save(t);
+  }
   this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.cleanup();},1000);this.timer.unref();
  }
  save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.taskEvents.publish(t);}

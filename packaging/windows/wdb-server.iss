@@ -42,7 +42,8 @@ Type: files; Name: "{app}\installation-health.json"
 [Code]
 var
   AccountPage: TInputQueryWizardPage;
-  TransactionStarted, TransactionFinished: Boolean;
+  TransactionStarted, TransactionFinished, CommitFailed: Boolean;
+  ActionError: String;
   DesktopAccount, ExternalNode: String;
   NodeMessage: String;
 
@@ -120,7 +121,7 @@ begin
 end;
 
 function RunAction(Action: String): Boolean;
-var Args, Script: String; Code: Integer;
+var Args, Script: String; Code: Integer; Lines: TArrayOfString;
 begin
   Script := ExpandConstant('{tmp}\wdb-payload\scripts\installer-action.ps1');
   Args := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + Quoted(Script) +
@@ -129,6 +130,10 @@ begin
     ' -DesktopUser ' + Quoted(DesktopAccount) + ' -RuntimeMode {#RuntimeMode}';
   if ExternalNode <> '' then Args := Args + ' -NodePath ' + Quoted(ExternalNode);
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  ActionError := '';
+  if (Code = 12) and ((Action = 'Preflight') or (Action = 'Begin')) then
+    if LoadStringsFromFile(ExpandConstant('{commonappdata}\WdbInstaller\preflight-error.txt'), Lines) then
+      if GetArrayLength(Lines) > 0 then ActionError := Lines[0];
   Log('WDB action ' + Action + ', exit ' + IntToStr(Code));
 end;
 
@@ -145,9 +150,11 @@ begin
   end;
   ExtractTemporaryFiles('{tmp}\wdb-payload\*');
   if not RunAction('Preflight') then begin
+    if ActionError <> '' then begin Result := ActionError; Exit; end;
     Result := 'WDB preflight failed. The existing installation was not stopped. Check Windows/.NET requirements, protected Node path, disk space and ports. See C:\ProgramData\WdbInstaller\installer.log.'; Exit;
   end;
   if not RunAction('Begin') then begin
+    if ActionError <> '' then begin Result := ActionError; Exit; end;
     Result := 'WDB could not prepare a recoverable upgrade. See the installer diagnostic log.'; Exit;
   end;
   TransactionStarted := True;
@@ -157,11 +164,13 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
     if not RunAction('Commit') then begin
-      RunAction('Rollback');
-      RaiseException('WDB startup validation failed. Previous program restored; user data retained.');
+      CommitFailed := True;
+      if not RunAction('Rollback') then
+        RaiseException('WDB installation and rollback failed. See C:\ProgramData\WdbInstaller\installer.log.');
+      RaiseException('WDB installation failed. Rollback completed. See C:\ProgramData\WdbInstaller\installer.log and C:\ProgramData\wdb\logs\service-host.log.');
     end;
   end;
-  if CurStep = ssDone then begin
+  if (CurStep = ssDone) and not CommitFailed then begin
     if not RunAction('Finish') then RaiseException('WDB installation finalization failed.');
     TransactionFinished := True;
   end;

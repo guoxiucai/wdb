@@ -3,11 +3,12 @@
 // helper availability without creating a client or granting remote authorization.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),https=require('node:https');
 const {runOperation}=require('../src/operations');
-const [dataDir,port,helperPort]=process.argv.slice(2);
+const [dataDir,port,helperPort,address='0.0.0.0']=process.argv.slice(2);
+const host=address==='0.0.0.0'?'127.0.0.1':address==='::'?'::1':address;
 (async()=>{
  const expected=fs.readFileSync(path.join(dataDir,'fingerprint'),'utf8').trim().toLowerCase();
  await new Promise((resolve,reject)=>{
-  const req=https.request({host:'127.0.0.1',port:Number(port),path:'/v1/health',rejectUnauthorized:false,agent:false},res=>{res.resume();res.on('end',()=>res.statusCode===401?resolve():reject(Error('Expected protected health HTTP 401, got '+res.statusCode)));});
+  const req=https.request({host,port:Number(port),path:'/v1/health',rejectUnauthorized:false,agent:false},res=>{res.resume();res.on('end',()=>res.statusCode===401?resolve():reject(Error('Expected protected health HTTP 401, got '+res.statusCode)));});
   req.on('error',reject);req.setTimeout(4000,()=>req.destroy(Error('HTTPS startup timeout')));
   req.on('socket',socket=>socket.once('secureConnect',()=>{const actual=crypto.createHash('sha256').update(socket.getPeerCertificate().raw).digest('hex');if(actual!==expected)req.destroy(Error('Installed TLS identity mismatch'));else req.end();}));
  });

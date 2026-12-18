@@ -30,10 +30,10 @@ Start-Service WdbService
 Start-ScheduledTask -TaskName WdbDesktopHelper
 $diagnostic=$null
 for($attempt=0;$attempt -lt 15;$attempt++){
- try{$raw=& $Runtime.path (Join-Path $InstallDirectory 'scripts\installer-health.js') $DataDirectory $Port $HelperPort 2>$null;if($LASTEXITCODE -eq 0){$diagnostic=$raw | ConvertFrom-Json;if($diagnostic.desktop.available -or $attempt -ge 5){break}}}catch{}
+ try{$raw=& $Runtime.path (Join-Path $InstallDirectory 'scripts\installer-health.js') $DataDirectory $Port $HelperPort $ListenAddress 2>$null;if($LASTEXITCODE -eq 0){$diagnostic=$raw | ConvertFrom-Json;if($diagnostic.desktop.available -or $attempt -ge 5){break}}}catch{}
  Start-Sleep -Milliseconds 600
 }
-if(!$diagnostic){throw 'Service failed HTTPS startup validation'}
+if(!$diagnostic){throw 'Service failed HTTPS startup validation. See logs/service-host.log in the WDB data directory.'}
 $service=Get-CimInstance Win32_Service -Filter "Name='WdbService'"
 $child=@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($service.ProcessId)" | Where-Object {$_.ExecutablePath -eq $Runtime.path})
 if($service.State -ne 'Running' -or $service.StartName -ne 'LocalSystem' -or $child.Count -ne 1){throw 'SYSTEM service runtime binding is not active'}
