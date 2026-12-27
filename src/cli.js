@@ -14,7 +14,7 @@ const DEFAULT_PORT = 18766;
 const ACTIVE = new Set(['accepted', 'queued', 'running']);
 const FAILED = new Set(['failed', 'timeout', 'timed_out', 'cancelled', 'canceled', 'needs_intervention', 'needs_manual_intervention', 'needs_attention', 'unknown', 'interrupted', 'result_unknown']);
 const BOOL_OPTIONS = new Set(['json', 'detach', 'overwrite', 'admin', 'recursive', 'follow', 'watch', 'help', 'version','interactive','local','check','yes','no-skill']);
-const {CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,isTransient}=require('./client-transport');
+const {CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,consumeLogEvents,isTransient}=require('./client-transport');
 const {normalizeDeviceId}=require('./device-id');
 function parseArgv(argv) {
   const positional = [], options = {};
@@ -261,16 +261,43 @@ async function followLogs(device, op, args, options, io, configDir) {
   const interval = numberOption(options['poll-ms'], 1000, '--poll-ms', 100);
   const duration = numberOption(options.duration, Infinity, '--duration', 1);
   const started = Date.now(); let previous = null, stopped = false, count = 0;
-  const seen = new Set();
-  const interrupt = () => { stopped = true; };
+  const seen = new Set(), controller = new AbortController();
+  let deadline;
+  const interrupt = () => { stopped = true; controller.abort(); };
   process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
   function emit(kind, data) {
     count++;
-    if (options.json) io.stdout.write(`${JSON.stringify(makeEnvelope({ kind, ...data }, { deviceId: device.deviceId, status: 'running' }))}\n`);
-    else io.stdout.write(kind === 'content' ? data.text : `${JSON.stringify({ kind, ...data })}\n`);
+    if (options.json) return io.stdout.write(`${JSON.stringify(makeEnvelope({ kind, ...data }, { deviceId: device.deviceId, status: 'running' }))}\n`);
+    return io.stdout.write(kind === 'content' ? data.text : `${JSON.stringify({ kind, ...data })}\n`);
   }
   try {
-    while (!stopped && Date.now() - started < duration) {
+    const health = await discoverServer(device);
+    if (health.data?.logFollow === true) {
+      const { signal } = controller;
+      const expire = () => {
+        const remaining = duration - (Date.now() - started);
+        if (remaining <= 0) controller.abort();
+        else if (Number.isFinite(duration)) deadline = setTimeout(expire, Math.min(remaining, 2147483647));
+      };
+      expire();
+      try {
+        if (!signal.aborted) await consumeLogEvents(device, { op, args, intervalMs: interval }, {
+          signal, onTick: () => ensureEnabled(device),
+          async onEvent(event, {data}) {
+            const {kind, ...values} = data;
+            if (emit(kind, values) === false) await require('node:events').once(io.stdout, 'drain', {signal});
+          }
+        });
+      } catch (e) {
+        if (!signal.aborted && e.code !== 'CLIENT_DISCONNECTED') {
+          if (e.code !== 'ECONNRESET') throw e;
+          let enabled = true;
+          try { await ensureEnabled(device); }
+          catch (state) { if (state.code !== 'CLIENT_DISCONNECTED') throw state; enabled = false; }
+          if (enabled) throw e;
+        }
+      }
+    } else while (!stopped && Date.now() - started < duration) {
       const currentConfig = await readConfig(configDir);
       const savedDevice=currentConfig.devices.find(entry => entry.url === device.url);
       if (!savedDevice || savedDevice.connected === false) break;
@@ -303,7 +330,7 @@ async function followLogs(device, op, args, options, io, configDir) {
       if (!stopped) await sleep(Math.min(interval, Math.max(0, duration - (Date.now() - started))));
     }
     return makeEnvelope({ stopped: true, emitted: count, reason: stopped ? 'interrupted' : Date.now() - started >= duration ? 'duration_limit' : 'disconnected' }, { deviceId: device.deviceId, durationMs: Date.now() - started });
-  } finally { process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
+  } finally { clearTimeout(deadline); controller.abort(); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
 }
 async function sha256(file) {
   const hash = crypto.createHash('sha256');
