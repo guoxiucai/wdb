@@ -471,6 +471,8 @@ Global: --json --device <address|id> --config <dir> --timeout <server-ms>
 Recovery: --reconnect-timeout <ms> (default 60000; 0 disables) --request-timeout <ms>
 Devices: --watch --poll-ms <ms> --probe-timeout <ms> (default 2000)
 Tasks: --detach --wait-timeout <client-ms> --follow --poll-ms <ms>
+  If task list reports detailsOmitted, use task get <id>.
+  If output is truncated or an outcome is unknown, verify before repeating actions.
 Credentials: macOS ~/Library/Application Support/wdb/client;
   Windows %LOCALAPPDATA%\\wdb\\client (override: --config > WDB_CONFIG).
 Observe task state before retrying side effects after timeouts.
