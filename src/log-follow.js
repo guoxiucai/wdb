@@ -93,10 +93,18 @@ class LogFollowers{
   const controller=new AbortController(),signal=controller.signal;
   const stop=()=>controller.abort();
   const session={client,stop};
+  const authorize=()=>{
+   if(client.revokedAt||!bridge.isApproved(client))throw fail('UNAUTHORIZED','Log authorization ended');
+  };
   const write=async frame=>{
+   authorize();
    signal.throwIfAborted();
    if(Buffer.byteLength(frame)>32*1024**2)throw fail('RESPONSE_TOO_LARGE','Log event exceeds 32 MiB');
-   if(!res.write(frame))await once(res,'drain',{signal});
+   if(!res.write(frame)){
+    const timeout=setTimeout(stop,30000);
+    try{await once(res,'drain',{signal});}
+    finally{clearTimeout(timeout);}
+   }
   };
   const run=async()=>{
    const id=bridge.config.deviceId;
@@ -104,14 +112,12 @@ class LogFollowers{
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
     res.flushHeaders();
     while(!signal.aborted){
-     if(client.revokedAt||!bridge.isApproved(client))throw fail('UNAUTHORIZED','Log authorization ended');
+     authorize();
      const events=await read(signal);
-     if(client.revokedAt||!bridge.isApproved(client))throw fail('UNAUTHORIZED','Log authorization ended');
      for(const data of events)await write('event: log\ndata: '+JSON.stringify(envelope(id,data,'running'))+'\n\n');
      const next=Date.now()+intervalMs;
      do{
       await delay(Math.min(5000,next-Date.now()),undefined,{signal});
-      if(client.revokedAt||!bridge.isApproved(client))throw fail('UNAUTHORIZED','Log authorization ended');
       if(Date.now()-lastBeat>=5000){
        await write(': heartbeat\n\n');
        lastBeat=Date.now();

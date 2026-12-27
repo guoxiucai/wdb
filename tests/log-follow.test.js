@@ -71,6 +71,17 @@ test('CLI receives incremental NDJSON without creating history, releases subscri
  await until(()=>!bridge.followers.active.size);
  assert.equal(bridge.tasks.size,0);
 });
+test('large mixed-language SSE data survives chunk boundaries without extending control leases',async t=>{
+ const {bridge,device,dir}=await fixture(t);
+ const text='abc中🚀'.repeat(180000),file=path.join(dir,'large.log');
+ fs.writeFileSync(file,text);
+ const {consumeLogEvents,withTransport}=require('../src/client-transport');
+ const result=await withTransport(()=>consumeLogEvents(device,{op:'logs.file',args:{path:file,limitBytes:4*1024**2}},{onEvent:()=>true}));
+ assert.equal(result.data.text.length,text.length);
+ assert.ok(result.data.text===text);
+ assert.equal(bridge.leases.has(device.clientId),false);
+ await until(()=>bridge.followers.active.size===0);
+});
 test('new CLI falls back to legacy log tasks and rejects unsupported explicit pages',async t=>{
  const {bridge,device,dir}=await fixture(t);
  bridge.server.prependListener('request',(req,res)=>{

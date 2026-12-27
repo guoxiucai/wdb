@@ -140,13 +140,22 @@ async function consumeEvents(device,{id,query,stdoutOffset,timeoutMs=10000,signa
   if(response.statusCode>=400){await responseJson(response);throw new CliError('INVALID_RESPONSE','Event subscription failed.');}
   if(response.statusCode!==200||!/^text\/event-stream(?:;|$)/i.test(response.headers['content-type']||''))throw new CliError('INVALID_RESPONSE','Expected a task event stream.');
   req.setTimeout(Math.max(timeoutMs,5000));response.setEncoding('utf8');
-  let pendingLine='',event='',data=[],size=0;
+  let fragments=[],event='',data=[],size=0;
   for await(const chunk of response){
-   await onTick?.();pendingLine+=chunk;
-   if(Buffer.byteLength(pendingLine)+size>32*1024*1024)throw new CliError('RESPONSE_TOO_LARGE','Task event exceeds 32 MB.');
-   let end;
-   while((end=pendingLine.indexOf('\n'))!==-1){
-    const line=pendingLine.slice(0,end).replace(/\r$/,'');pendingLine=pendingLine.slice(end+1);
+   await onTick?.();
+   // Large log records span many TLS chunks. Count each byte once and join
+   // fragments only after a complete SSE line arrives.
+   let start=0;
+   while(start<chunk.length){
+    const end=chunk.indexOf('\n',start);
+    const part=chunk.slice(start,end<0?undefined:end);
+    size+=Buffer.byteLength(part)+(end<0?0:1);
+    if(size>32*1024*1024)throw new CliError('RESPONSE_TOO_LARGE','Event exceeds 32 MiB.');
+    fragments.push(part);
+    if(end<0)break;
+    const line=fragments.join('').replace(/\r$/,'');
+    fragments=[];
+    start=end+1;
     if(line===''){
      if(data.length){
       let value;try{value=JSON.parse(data.join('\n'));}catch{throw new CliError('INVALID_RESPONSE','Server returned an invalid task event.');}
@@ -163,10 +172,10 @@ async function consumeEvents(device,{id,query,stdoutOffset,timeoutMs=10000,signa
      }
      event='';data=[];size=0;
     }else if(line.startsWith('event:'))event=line.slice(6).replace(/^ /,'');
-    else if(line.startsWith('data:')){const value=line.slice(5).replace(/^ /,'');data.push(value);size+=Buffer.byteLength(value)+1;}
+    else if(line.startsWith('data:')){const value=line.slice(5).replace(/^ /,'');data.push(value);}
    }
   }
-  throw new CliError('ECONNRESET','Task event stream ended before task completion.');
+  throw new CliError('ECONNRESET',query?'Log subscription ended unexpectedly.':'Task event stream ended before task completion.');
  }catch(error){if(signal?.aborted)throw signal.reason;throw error;}
  finally{req?.destroy();}
 }

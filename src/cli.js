@@ -274,6 +274,7 @@ async function followLogs(device, op, args, options, io, configDir) {
     const health = await discoverServer(device);
     if (health.data?.logFollow === true) {
       const { signal } = controller;
+      let nextCheck = 0;
       const expire = () => {
         const remaining = duration - (Date.now() - started);
         if (remaining <= 0) controller.abort();
@@ -282,7 +283,11 @@ async function followLogs(device, op, args, options, io, configDir) {
       expire();
       try {
         if (!signal.aborted) await consumeLogEvents(device, { op, args, intervalMs: interval }, {
-          signal, onTick: () => ensureEnabled(device),
+          signal, onTick() {
+            if (Date.now() < nextCheck) return;
+            nextCheck = Date.now() + 500;
+            return ensureEnabled(device);
+          },
           async onEvent(event, {data}) {
             const {kind, ...values} = data;
             if (emit(kind, values) === false) await require('node:events').once(io.stdout, 'drain', {signal});
