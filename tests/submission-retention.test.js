@@ -5,7 +5,36 @@ const {Bridge}=require('../src/server');
 const {fixture,until}=require('./stream-fixture');
 const {api,withTransport}=require('../src/client-transport');
 const {RECOVERY_MS}=require('../src/submission-store');
-const {main,saveConfig}=require(process.env.WDB_TEST_LEGACY_CLI||'../src/cli');
+const cli=process.env.WDB_TEST_LEGACY_CLI||require.resolve('../src/cli');
+const {main,saveConfig}=require(cli);
+const {execFile}=require('node:child_process');
+const exec=require('node:util').promisify(execFile);
+
+test('v1 CLI reads full and oversized lists, waits, fetches, and deletes retained results',async t=>{
+ const {bridge,device,dir}=await fixture(t);
+ const file=path.join(dir,'sample.log'),profile=path.join(dir,'client'),text='测'.repeat(7000);
+ fs.writeFileSync(file,text);
+ await saveConfig(profile,{devices:[device]});
+ const run=async(...args)=>{
+  const {stdout}=await exec(process.execPath,[cli,'--config',profile,'--json',...args],{windowsHide:true,timeout:15000});
+  return JSON.parse(stdout).data;
+ };
+ const task=await run('logs','file','--path',file);
+ assert.equal(task.data.text,text);
+ assert.equal((await run('task','wait',task.id)).status,'succeeded');
+ assert.equal((await run('task','list')).tasks[0].data.text,text);
+ const big='x'.repeat(1024**2);
+ for(let i=0;i<33;i++)bridge.tasks.set(String(i),{id:String(i),clientId:device.clientId,status:'succeeded',data:{text:big}});
+ const summary=await run('task','list');
+ assert.equal(summary.tasks.length,34);
+ assert.equal(summary.tasks[0].id,task.id);
+ assert.equal(summary.detailsOmitted,true);
+ assert.equal((await run('task','get',task.id)).data.text,text);
+ assert.equal((await run('task','delete',task.id)).deleted,task.id);
+ const legacy=await withTransport(()=>api(device,'POST','/v1/tasks',{op:'logs.file',args:{path:file}}));
+ await until(()=>!bridge.active.size);
+ assert.equal((await run('task','get',legacy.data.id)).status,'succeeded');
+});
 
 test('v1 CLI lost response after eviction returns original unknown without another execution',async t=>{
  const {bridge,device,dir}=await fixture(t);
