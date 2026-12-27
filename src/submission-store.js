@@ -55,7 +55,7 @@ class SubmissionStore {
   if(!t.submissionId)return;
   const key=this.key(t);
   atomic(this.file(key),this.receipt(t),{flush:true});
-  this.index.set(key,t);
+  this.index.set(key,this.receipt(t));
  }
  remember(key,record){
   this.index.set(key,record);

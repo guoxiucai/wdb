@@ -5,6 +5,7 @@ const {ROOT,argv,fail,atomic,read,sha,hashFile,equal,body,envelope,send}=require
 const {normalizeDeviceId}=require('./device-id');
 const {loadConfig}=require('./server-config');
 const {requestApproval,clientName,TEMPORARY_IDLE_MS}=require('./pairing');
+const {TaskStore}=require('./task-store');
 const {SubmissionStore}=require('./submission-store');
 const {TaskEvents}=require('./task-events');
 const {ServerStreams}=require('./server-streams');
@@ -17,7 +18,7 @@ class Bridge {
   this.options=options;this.config=loadConfig(this.dir);
   const installation=read(path.join(this.dir,'installation.json'),{});this.config.helperPort=options.helperPort||installation.helperPort||this.config.helperPort;
   this.helperSecret=fs.readFileSync(path.join(this.dir,'helper-secret'),'utf8').trim();
-  this.clients=read(path.join(this.dir,'clients.json'),[]);this.tasks=new Map();this.active=new Map();this.leases=new Map();this.pairAttempts=new Map();this.uploads=new Set();this.clientSockets=new Map();
+  this.clients=read(path.join(this.dir,'clients.json'),[]);this.store=new TaskStore(this.dir);this.tasks=this.store.tasks;this.active=new Map();this.leases=new Map();this.pairAttempts=new Map();this.uploads=new Set();this.clientSockets=new Map();
   this.temporaryClients=new Map();this.taskEvents=new TaskEvents();
   this.forwarding=new ForwardServer();
   this.streams=new ServerStreams({deviceId:this.config.deviceId,authorize:req=>{const c=req.owner||this.identify(req);if(c.revokedAt||!this.clients.includes(c))throw fail('UNAUTHORIZED','Client was revoked',401);if(!this.isApproved(c))throw fail('PAIRING_REQUIRED','Client authorization expired',401);return c;},renew:c=>{if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());},audit:event=>this.audit(event),factories:options.streamFactories||{...this.forwarding.factories(),shell:shellFactory({helperPort:this.config.helperPort,helperSecret:this.helperSecret,deviceId:this.config.deviceId,desktopUser:installation.desktopUser})}});
@@ -31,13 +32,14 @@ class Bridge {
     if(t.op.startsWith('input.')||t.op==='record.start')fs.writeFileSync(path.join(this.dir,'tasks',f.name,'cancel'),'SERVICE_RESTARTED');
     t.status='unknown';t.error={code:'SERVICE_RESTARTED',message:'Service restarted; prior operation outcome cannot be confirmed'};t.endedAt=new Date().toISOString();
    }
-   this.tasks.set(t.id,t);
    if(interrupted || normalizeDeviceId(t.deviceId)!==t.deviceId)this.save(t);
+   else this.store.track(t);
   }
+  this.store.orderRecovered();
   this.submissions=new SubmissionStore(this.dir,this.tasks);
-  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.cleanup();this.submissions.sweep();},1000);this.timer.unref();
+  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.store.reconcile();this.cleanup();this.submissions.sweep();},1000);this.timer.unref();
  }
- save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.taskEvents.publish(t);}
+ save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.store.track(t);this.taskEvents.publish(t);}
  audit(event){fs.appendFileSync(path.join(this.dir,'audit.jsonl'),JSON.stringify({...event,deviceId:this.config.deviceId,time:new Date().toISOString()})+'\n');}
  persistClients(){atomic(path.join(this.dir,'clients.json'),this.clients);}
  listClients(){return {clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)}))};}
@@ -46,7 +48,7 @@ class Bridge {
  isApproved(c){return c.remembered!==false||Date.now()-(this.temporaryClients.get(c.id)||0)<(this.options.temporaryIdleMs||TEMPORARY_IDLE_MS);}
  approve(c,remember){c.remembered=remember;c.approvedAt=new Date().toISOString();if(remember)this.temporaryClients.delete(c.id);else this.temporaryClients.set(c.id,Date.now());this.persistClients();}
  auth(req,refreshLease=true){const c=this.identify(req);if(!this.isApproved(c)){this.temporaryClients.delete(c.id);throw fail('PAIRING_REQUIRED','Temporary authorization ended. Run connect to request approval on the server again.',401);}if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());if(refreshLease)this.leases.set(c.id,Date.now());let sockets=this.clientSockets.get(c.id);if(!sockets){sockets=new Set();this.clientSockets.set(c.id,sockets);}if(!sockets.has(req.socket)){sockets.add(req.socket);req.socket.once('close',()=>{sockets.delete(req.socket);if(sockets.size===0)this.clientSockets.delete(c.id);});}return c;}
- owned(id,client){const t=this.tasks.get(id);if(!t||t.clientId!==client.id)throw fail('TASK_NOT_FOUND','Task not found for this client',404);return t;}
+ owned(id,client){const t=this.tasks.get(id);if(!t||t.clientId!==client.id)throw fail('TASK_NOT_FOUND','Task not found for this client',404);return this.store.detail(t);}
  cancel(t,reason='CANCEL_REQUESTED'){const a=this.active.get(t.id);if(!a)return;fs.writeFileSync(path.join(a.dir,'cancel'),reason);a.controller.abort();t.cancelRequested=true;t.cancelReason=reason;this.save(t);}
  async submit(client,b){
   if(typeof b.op!=='string'||!b.op)throw fail('INVALID_ARGUMENT','Task operation required');
@@ -56,10 +58,11 @@ class Bridge {
    if(typeof b.submissionId!=='string'||!/^[a-f0-9-]{36}$/i.test(b.submissionId))throw fail('INVALID_SUBMISSION_ID','submissionId must be a UUID');
    submissionHash=sha(JSON.stringify({op:b.op,args:b.args||{},timeoutMs:b.timeoutMs}));
    const existing=this.submissions.lookup(client.id,b.submissionId,submissionHash);
-   if(existing)return existing;
+   if(existing)return this.tasks.has(existing.id)?this.owned(existing.id,client):existing;
   }
   if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
-  this.cleanup();if(this.artifactBytes()>=this.config.maxArtifactBytes)throw fail('ARTIFACT_SPACE_EXHAUSTED','Task storage quota exhausted',507);
+  this.cleanup();if(this.store.unmeasured.size)throw fail('ARTIFACT_ACCOUNTING_FAILED','Task storage usage is unavailable',507);
+  if(this.artifactBytes()>=this.config.maxArtifactBytes)throw fail('ARTIFACT_SPACE_EXHAUSTED','Task storage quota exhausted',507);
   const defaultTimeout=b.op==='record.start'?(Number(b.args?.durationSeconds||600)*1000+30000):120000;
   const timeoutMs=Number(b.timeoutMs||b.args?.timeoutMs||defaultTimeout);if(!Number.isFinite(timeoutMs)||timeoutMs<1||timeoutMs>24*3600*1000)throw fail('INVALID_TIMEOUT','Timeout must be 1..86400000 ms');
   const id=crypto.randomUUID(),dir=path.join(this.dir,'tasks',id);
@@ -71,7 +74,7 @@ class Bridge {
    this.submissions.remove(t,()=>{});
    throw e;
   }
-  this.tasks.set(id,t);const controller=new AbortController();this.active.set(id,{controller,dir});this.leases.set(client.id,Date.now());
+  const controller=new AbortController();this.active.set(id,{controller,dir});this.leases.set(client.id,Date.now());
   setImmediate(async()=>{
    if(controller.signal.aborted){t.status='cancelled';t.endedAt=new Date().toISOString();t.error={code:'CANCELLED',message:'Cancelled before execution'};this.active.delete(id);this.save(t);return;}
    t.status='running';t.startedAt=new Date().toISOString();this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:'running'});
@@ -84,11 +87,14 @@ class Bridge {
    finally{t.endedAt=new Date().toISOString();t.durationMs=Date.now()-Date.parse(t.startedAt);this.active.delete(id);this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:t.status,error:t.error});}
   });return t;
  }
- artifactBytes(){let total=0;for(const t of this.tasks.values()){const dir=path.join(this.dir,'tasks',t.id);try{for(const f of fs.readdirSync(dir))total+=fs.statSync(path.join(dir,f)).size;}catch{}}return total;}
- cleanup(){let size=this.artifactBytes();const terminal=[...this.tasks.values()].filter(t=>!['accepted','running'].includes(t.status)).sort((a,b)=>Date.parse(a.endedAt)-Date.parse(b.endedAt));for(const t of terminal){if(Date.now()-Date.parse(t.endedAt)<this.config.retentionHours*3600*1000&&size<this.config.maxArtifactBytes)continue;const dir=path.join(this.dir,'tasks',t.id);let bytes=0;try{for(const f of fs.readdirSync(dir))bytes+=fs.statSync(path.join(dir,f)).size;this.removeTask(t);size-=bytes;}catch{}}}
+ artifactBytes(){return this.store.bytes;}
+ cleanup(){
+  for(const id of this.active.keys())this.store.measure(id);
+  this.store.cleanup(this.config,t=>this.removeTask(t));
+ }
  removeTask(t){
   this.submissions.remove(t,()=>fs.rmSync(path.join(this.dir,'tasks',t.id),{recursive:true,force:true}));
-  this.tasks.delete(t.id);
+  this.store.forget(t.id);
  }
  async route(req,res){
   const started=Date.now(),requestId=crypto.randomUUID();let client;
@@ -137,7 +143,7 @@ class Bridge {
    if(u.pathname==='/v1/clients'&&req.method==='GET')return respond({clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)}))});
    if(u.pathname.startsWith('/v1/clients/')&&req.method==='DELETE'){const id=decodeURIComponent(u.pathname.split('/').pop()),c=this.clients.find(c=>c.id===id);if(!c)throw fail('CLIENT_NOT_FOUND','Client not found',404);c.revokedAt=new Date().toISOString();this.persistClients();this.streams.disconnect(id,'UNAUTHORIZED');this.leases.delete(id);for(const t of this.tasks.values())if(t.clientId===id)this.cancel(t,'AUTHORIZATION_REVOKED');for(const socket of this.clientSockets.get(id)||[])if(socket!==req.socket)socket.destroy();return respond({revoked:id});}
    if(u.pathname==='/v1/tasks'&&req.method==='POST')return respond(await this.submit(client,await body(req)),'accepted',202);
-   if(u.pathname==='/v1/tasks'&&req.method==='GET')return respond({tasks:[...this.tasks.values()].filter(t=>t.clientId===client.id)});
+   if(u.pathname==='/v1/tasks'&&req.method==='GET')return respond(this.store.list(client.id));
    const events=/^\/v1\/tasks\/([^/]+)\/events$/.exec(u.pathname);
    if(events&&req.method==='GET')return this.taskEvents.subscribe(req,res,this.owned(events[1],client),this,u.searchParams);
    const match=/^\/v1\/tasks\/([^/]+)(?:\/(cancel|output))?$/.exec(u.pathname);
