@@ -62,10 +62,10 @@ class Bridge {
    const existing=this.submissions.lookup(client.id,b.submissionId,submissionHash);
    if(existing)return this.tasks.has(existing.id)?this.store.detail(this.owned(existing.id,client)):existing;
   }
+  const stopping=b.op==='record.stop'&&this.active.has(b.args?.id);
   if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
   const job=this.scheduler.check(client.id,b.op,Buffer.byteLength(JSON.stringify(b)));
-  this.cleanup();if(b.op!=='record.stop'&&this.store.unmeasured.size)throw fail('ARTIFACT_ACCOUNTING_FAILED','Task storage usage is unavailable',507);
-  if(b.op!=='record.stop'&&this.artifactBytes()>=this.config.maxArtifactBytes)throw fail('ARTIFACT_SPACE_EXHAUSTED','Task storage quota exhausted',507);
+  if(!stopping)this.checkCapacity();
   const defaultTimeout=b.op==='record.start'?(Number(b.args?.durationSeconds||600)*1000+30000):120000;
   const budget=Number(b.timeoutMs||b.args?.timeoutMs||defaultTimeout);if(!Number.isFinite(budget)||budget<1||budget>24*3600*1000)throw fail('INVALID_TIMEOUT','Timeout must be 1..86400000 ms');
   const id=crypto.randomUUID(),dir=path.join(this.dir,'tasks',id);
@@ -77,12 +77,14 @@ class Bridge {
    this.submissions.remove(t,()=>{});
    throw e;
   }
-  const controller=new AbortController();this.active.set(id,{controller,dir});this.leases.set(client.id,Date.now());
+  const controller=new AbortController();this.active.set(id,{controller,dir,job});this.leases.set(client.id,Date.now());
   this.scheduler.enqueue(job,controller.signal,Date.parse(t.createdAt)+Math.ceil(budget),async timeoutMs=>{
    if(controller.signal.aborted){t.status='cancelled';t.endedAt=new Date().toISOString();t.error={code:'CANCELLED',message:'Cancelled before execution'};this.active.delete(id);this.save(t);return;}
    if(!timeoutMs){t.status='timed_out';t.endedAt=new Date().toISOString();t.error={code:'TIMEOUT',message:'Timed out before execution'};this.active.delete(id);this.save(t);return;}
    try{
-    t.status='running';t.startedAt=new Date().toISOString();this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:'running'});
+    t.startedAt=new Date().toISOString();
+    if(job.queued&&!stopping)this.checkCapacity();
+    t.status='running';this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:'running'});
     const data=await runOperation(t.op,b.args||{},{id,dir,signal:controller.signal,timeoutMs,
      maxArtifactBytes:Math.max(1,this.config.maxArtifactBytes-this.artifactBytes()),maxOutput:this.config.maxOutputBytes,
      onOutput:(kind,text)=>{
@@ -96,9 +98,15 @@ class Bridge {
    finally{t.endedAt=new Date().toISOString();t.durationMs=Date.now()-Date.parse(t.startedAt);this.active.delete(id);this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:t.status,error:t.error});}
   });return t;
  }
+ checkCapacity(){
+  this.cleanup();
+  if(this.store.unmeasured.size)throw fail('ARTIFACT_ACCOUNTING_FAILED','Task storage usage is unavailable',507);
+  if(this.artifactBytes()>=this.config.maxArtifactBytes)throw fail('ARTIFACT_SPACE_EXHAUSTED','Task storage quota exhausted',507);
+ }
  artifactBytes(){return this.store.bytes;}
  cleanup(){
-  for(const id of this.active.keys())this.store.measure(id);
+  // Queued jobs have only their already measured acceptance record.
+  for(const [id,{job}] of this.active)if(job.running)this.store.measure(id);
   this.store.cleanup(this.config,t=>this.removeTask(t));
  }
  removeTask(t){

@@ -38,6 +38,27 @@ test('bounded jobs preserve deduplication, cancellation and heartbeat while help
  assert.equal(bridge.scheduler.jobs.size,0);
 });
 
+test('pending jobs recheck artifact quota at dispatch and never run after shutdown',async t=>{
+ const {bridge,device}=await fixture(t);
+ const owner={id:device.clientId};
+ const submit=()=>bridge.submit(owner,{op:'logs.file',args:{path:__filename}});
+ const batch=await Promise.all(Array.from({length:6},submit));
+ assert.equal(bridge.active.get(batch[4].id).job.queued,true);
+ bridge.config.maxArtifactBytes=1;
+ bridge.config.retentionHours=24;
+ // Keep the first four records for this test so cleanup cannot make room.
+ bridge.store.cleanup=()=>{};
+ await until(()=>!bridge.active.size);
+ assert.equal(batch[4].error.code,'ARTIFACT_SPACE_EXHAUSTED');
+ assert.equal(batch[5].error.code,'ARTIFACT_SPACE_EXHAUSTED');
+ bridge.config.maxArtifactBytes=1024**3;
+ const pending=await Promise.all(Array.from({length:6},submit));
+ await bridge.close();
+ assert.ok(pending.every(task=>task.status==='cancelled'&&!task.startedAt));
+ assert.equal(bridge.scheduler.jobs.size,0);
+ await assert.rejects(submit(),{code:'SERVICE_STOPPED'});
+});
+
 test('desktop actions refuse contention, installation is serial, stop has reserved capacity',async()=>{
  const s=new TaskScheduler(),hold=Promise.withResolvers(),started=[];
  const submit=(client,op)=>{

@@ -45,6 +45,7 @@ class TaskScheduler{
   return job;
  }
  enqueue(job,signal,deadline,execute){
+  job.queued=!this.canRun(job);
   this.jobs.add(job);
   const done=Promise.withResolvers();
   job.done=done.promise;
