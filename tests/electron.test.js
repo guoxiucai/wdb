@@ -17,13 +17,15 @@ test('auto falls back to UIA only when CDP did not locate a control',async()=>{
 });
 test('uncertain CDP or UIA effects never trigger fallback or repeated actions',async()=>{
   for(const code of ['ACTION_OUTCOME_UNKNOWN','AMBIGUOUS_CONTROL','CDP_TIMEOUT']){const calls=[];await assert.rejects(runElectron('action',{window:'fixture',name:'Open',visual:{x:5,y:5,layoutId:'layout'}},ctx,{native:nativeFixture(calls),cdp:async()=>{throw fail(code,'uncertain');}}),{code});assert.deepEqual(calls.map(c=>c.op),['desktop.status']);}
-  const calls=[];await assert.rejects(runElectron('action',{window:'fixture',name:'Open',visual:{x:5,y:5,layoutId:'layout'}},ctx,{native:nativeFixture(calls,fail('TIMEOUT','uia timeout')),cdp:async()=>{throw fail('CDP_UNAVAILABLE','offline');}}),{code:'ACTION_OUTCOME_UNKNOWN'});assert.ok(!calls.some(c=>c.op==='input.mouse'));
+  const calls=[];await assert.rejects(runElectron('action',{window:'fixture',name:'Open',visual:{x:5,y:5,layoutId:'layout'}},ctx,{native:nativeFixture(calls,fail('TIMEOUT','uia timeout')),cdp:async()=>{throw fail('CDP_UNAVAILABLE','offline');}}),{code:'ACTION_OUTCOME_UNKNOWN'});assert.ok(!calls.some(c=>c.op==='visual.click'));
 });
 test('visual fallback verifies layout and target window before one physical click',async()=>{
-  const calls=[];const result=await runElectron('action',{backend:'visual',window:'fixture',x:12,y:34,layoutId:'layout'},ctx,{native:nativeFixture(calls)});assert.equal(result.backend,'visual');assert.deepEqual(calls.map(c=>c.op),['desktop.status','windows.action','windows.hitTest','input.mouse']);
+  const calls=[];const result=await runElectron('action',{backend:'visual',window:'fixture',x:12,y:34,layoutId:'layout'},ctx,{native:nativeFixture(calls)});assert.equal(result.backend,'visual');assert.deepEqual(calls.map(c=>c.op),['desktop.status','visual.click']);
+  assert.deepEqual(calls[1].args,{window:'fixture',x:12,y:34,layoutId:'layout'});
+  await assert.rejects(runElectron('action',{backend:'visual',window:'fixture',x:12,y:34,layoutId:'layout'},ctx,{native:async op=>{if(op==='visual.click')throw fail('TIMEOUT','unknown');return {available:true};}}),{code:'ACTION_OUTCOME_UNKNOWN'});
   assert.equal(calls.at(-1).args.layoutId,'layout');
   await assert.rejects(runElectron('action',{backend:'visual',window:'fixture',x:12,y:34},ctx,{native:nativeFixture([])}),{code:'INVALID_ARGUMENT'});
-  await assert.rejects(runElectron('action',{backend:'visual',window:'fixture',x:12,y:34,layoutId:'layout'},ctx,{native:async(op,args)=>op==='windows.hitTest'?{root:{window:'other'}}:nativeFixture([])(op,args)}),{code:'VISUAL_TARGET_MISMATCH'});
+  await assert.rejects(runElectron('action',{backend:'visual',window:'fixture',x:12,y:34,layoutId:'layout'},ctx,{native:async(op,args)=>op==='visual.click'?Promise.reject(fail('VISUAL_TARGET_MISMATCH','other')):nativeFixture([])(op,args)}),{code:'VISUAL_TARGET_MISMATCH'});
 });
 test('Electron refuses a locked desktop before discovering or controlling pages',async()=>{
   await assert.rejects(runElectron('targets',{},ctx,{native:async()=>({available:false}),cdp:async()=>assert.fail('must not dispatch')}),{code:'DESKTOP_UNAVAILABLE'});

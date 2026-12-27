@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path');
-const {fail}=require('./common');const {runVm}=require('./flutter-vm');const {runElectron}=require('./electron');
-const SAFE_UIA=new Set(['CONTROL_NOT_FOUND','STALE_CONTROL','PATTERN_UNAVAILABLE']);
+const {fail}=require('./common');const {runVm}=require('./flutter-vm');
+const {desktopAction,SAFE_UIA}=require('./desktop-action');
 const errorInfo=e=>({code:e.code||'FLUTTER_ERROR',message:e.message,details:e.details,artifacts:e.artifacts||[]});
 async function runFlutter(operation,args,ctx,{native,vm=runVm}={}){
   const deadline=Date.now()+(ctx.timeoutMs||120000),signal=AbortSignal.any([AbortSignal.timeout(ctx.timeoutMs||120000),...(ctx.signal?[ctx.signal]:[])]);
@@ -28,7 +28,7 @@ async function runFlutter(operation,args,ctx,{native,vm=runVm}={}){
   const attempts=[],candidates=backend==='auto'?['uia',...(args.visual?['visual']:[])]:[backend];
   for(const selected of candidates){
     try{
-      const data=await invoke((op,a,c)=>runElectron(op,a,c,{native}),'action',{...values,backend:selected});
+      const data=await desktopAction(selected,values,(op,a)=>invoke(native,op,a));
       return {...data,attempts:[...attempts,{backend:selected,status:'executed'}],artifacts:[...attempts.flatMap(x=>x.error.artifacts||[]),...(data.artifacts||[])]};
     }catch(e){attempts.push({backend:selected,status:'failed',error:errorInfo(e)});if(backend!=='auto'||!SAFE_UIA.has(e.code)||selected!=='uia'||signal.aborted){e.details={...e.details,attempts};throw e;}}
   }

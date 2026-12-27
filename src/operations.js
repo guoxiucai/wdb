@@ -13,7 +13,9 @@ async function native(op,args,ctx){
   const abort=()=>fs.writeFileSync(cancelFile,'cancel');ctx.signal?.addEventListener('abort',abort,{once:true});
   let timedOut=false;const deadline=setTimeout(()=>{timedOut=true;abort();},ctx.timeoutMs);
   try {
-    const r=await execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(ROOT,'native','desktop.ps1'),'-RequestFile',request],{timeoutMs:ctx.timeoutMs+5000,structured:true});
+    const exe=path.join(ROOT,'native','bin','DesktopBridge.exe');
+    if(!fs.existsSync(exe))throw fail('DESKTOP_BRIDGE_ERROR','Precompiled desktop bridge is missing. Repair the WDB installation.');
+    const r=await execute(exe,[request],{timeoutMs:ctx.timeoutMs+5000,structured:true});
     if(r.timedOut||timedOut)throw fail('TIMEOUT','Native operation timed out; observe before retrying');
     let result;try{result=JSON.parse(r.stdout.replace(/^\uFEFF/,''));}catch{throw fail('NATIVE_ERROR','Native bridge produced invalid JSON');}
     if(!result.ok)throw fail(result.error?.code||'NATIVE_ERROR',result.error?.message||'Native operation failed');return result.data;

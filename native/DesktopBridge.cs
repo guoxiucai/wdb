@@ -64,6 +64,7 @@ public static class DesktopBridge {
             case "screenshot": return Screenshot(a);
             case "windows.list": return Windows(a);
             case "windows.hitTest": return HitTest(a);
+            case "visual.click": return VisualClick(a);
             case "windows.action": return WindowAction(a);
             case "app.launch": return Launch(a);
             case "ui.tree": return Tree(a);
@@ -224,6 +225,24 @@ public static class DesktopBridge {
         var child=WindowFromPoint(point);Require(child!=IntPtr.Zero,"WINDOW_NOT_FOUND","No window at point.");
         var root=GetAncestor(child,2);var className=new StringBuilder(256);GetClassName(child,className,className.Capacity);
         return new {x=point.X,y=point.Y,child=WindowInfo(child),childClass=className.ToString(),root=WindowInfo(root==IntPtr.Zero?child:root),coordinateSpace="virtual-desktop-physical",layoutId=Layout()};
+    }
+    static object VisualClick(Dictionary<string,object>a) {
+        string window=S(a,"window"),layout=S(a,"layoutId");
+        Require(layout!="" && V(a,"x")!=null && V(a,"y")!=null,"INVALID_ARGUMENT","Window, layout and point required.");
+        Cancelled(a);
+        WindowAction(new Dictionary<string,object>{{"window",window},{"action","focus"}});
+        Cancelled(a);
+        var point=new POINT(I(a,"x"),I(a,"y"));
+        Require(Screen.AllScreens.Any(s=>s.Bounds.Contains(point.X,point.Y)),"INVALID_COORDINATE","Point is outside all monitors.");
+        Require(Available(),"DESKTOP_UNAVAILABLE","Desktop became unavailable.");
+        Require(Layout()==layout,"DISPLAY_CHANGED","Display layout changed during activation.");
+        IntPtr target=Window(window);
+        Require(GetForegroundWindow()==target && GetAncestor(WindowFromPoint(point),2)==target,"VISUAL_TARGET_MISMATCH","Point belongs to another window; observe again.");
+        Position(point.X,point.Y);
+        Cancelled(a);
+        Require(Cursor.Position.X==point.X && Cursor.Position.Y==point.Y && GetForegroundWindow()==target && GetAncestor(WindowFromPoint(point),2)==target,"VISUAL_TARGET_MISMATCH","Target changed before click; observe again.");
+        Send(MouseInput(2u),MouseInput(4u));
+        return new {method="SendInput",action="click",position=new {x=point.X,y=point.Y}};
     }
     static object WindowAction(Dictionary<string,object>a) {
         IntPtr h=Window(S(a,"window")); string action=S(a,"action");

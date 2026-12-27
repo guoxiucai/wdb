@@ -41,6 +41,13 @@ test('native desktop observation, UIA, input, true multitouch, stale references 
     call('windows.action',{window,action:'focus'});
     call('ui.action',{reference:input.reference,action:'focus'});call('input.key',{key:'ctrl+A'});call('input.text',{text:'键盘 Unicode 123'});call('ui.action',{reference:button.reference,action:'invoke'});assert.match(fs.readFileSync(log,'utf8'),/键盘 Unicode 123/);
     call('ui.action',{reference:button.reference,action:'click',method:'input'});await pause(150);assert.match(fs.readFileSync(log,'utf8'),/CLICK 3/);
+    const point={window,layoutId:screens.layoutId,x:Math.round(button.bounds.x+button.bounds.width/2),y:Math.round(button.bounds.y+button.bounds.height/2)};
+    assert.equal(request('visual.click',{...point,layoutId:'stale'}).error.code,'DISPLAY_CHANGED');
+    assert.equal(request('visual.click',{...point,cancelFile:cancelUi}).error.code,'CANCELLED');
+    assert.equal(request('visual.click',{...point,x:screens.virtualBounds.x,y:screens.virtualBounds.y}).error.code,'VISUAL_TARGET_MISMATCH');
+    assert.equal(call('visual.click',point).action,'click');
+    await pause(150);
+    assert.equal((fs.readFileSync(log,'utf8').match(/^CLICK /gm)||[]).length,4);
     const shot=call('screenshot',{window,path:path.join(tmp,'window.png')});assert.ok(shot.bytes>1000);assert.equal(shot.coordinateSpace,'virtual-desktop-physical');
     const canvas=call('ui.find',{window,name:'wdb touch canvas'}).controls[0];assert.ok(canvas);const x=Math.round(canvas.bounds.x+30),y=Math.round(canvas.bounds.y+40);
     const hit=call('windows.hitTest',{x,y});assert.equal(hit.root.window,window);assert.equal(hit.child.pid,proc.pid);
