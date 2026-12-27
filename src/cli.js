@@ -449,7 +449,8 @@ const HELP = `wdb — Windows Debug Bridge
   wdb shell [--interactive] [--program powershell|cmd|pwsh] [--cwd <dir>] [--admin]
   wdb forward <tcp:listen-port> <tcp:target-port> [--json]
   wdb reverse <tcp:listen-port> <tcp:target-port> [--json]
-  wdb task list|get <id>|wait <id>|cancel <id>|output <id>|delete <id>
+  wdb task list [--limit 1..200] [--cursor <nextCursor>]
+  wdb task get <id>|wait <id>|cancel <id>|output <id>|delete <id>
   wdb push <local-file-or-dir> <remote-path> [--overwrite]
   wdb pull <remote-file> <local-path> [--overwrite]
   wdb pull <remote-dir> <local-dir> --recursive
@@ -563,7 +564,17 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     else throw new CliError('INVALID_ARGUMENT', 'Use clients list or clients revoke <clientId>.');
   } else if (command === 'task') {
     const [action = 'list', id] = words;
-    if (action === 'list') result = await api(device, 'GET', '/v1/tasks');
+    if (action === 'list') {
+      const params = new URLSearchParams();
+      if (options.limit !== undefined || options.cursor !== undefined) {
+        const limit = String(options.limit ?? 50);
+        if (!/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 200 || (options.cursor !== undefined && typeof options.cursor !== 'string')) throw new CliError('INVALID_ARGUMENT', 'Use --limit 1..200 and a cursor returned by task list.');
+        if (!(await discoverServer(device)).data.taskPagination) throw new CliError('FEATURE_UNAVAILABLE', 'Server does not support task pagination. Use task list without options.');
+        params.set('limit', limit);
+        if (options.cursor !== undefined) params.set('cursor', options.cursor);
+      }
+      result = await api(device, 'GET', '/v1/tasks' + (params.size ? '?' + params : ''));
+    }
     else if (!id) throw new CliError('INVALID_ARGUMENT', 'Task ID is required.');
     else if (action === 'get') result = await api(device, 'GET', `/v1/tasks/${encodeURIComponent(id)}`);
     else if (action === 'cancel') result = await api(device, 'POST', `/v1/tasks/${encodeURIComponent(id)}/cancel`, {});
