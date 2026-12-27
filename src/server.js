@@ -62,8 +62,12 @@ class Bridge {
    const existing=this.submissions.lookup(client.id,b.submissionId,submissionHash);
    if(existing)return this.tasks.has(existing.id)?this.store.detail(this.owned(existing.id,client)):existing;
   }
-  const stopping=b.op==='record.stop'&&this.active.has(b.args?.id);
-  if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
+  let stopping=false;
+  if(b.op==='record.stop'){
+   const target=this.owned(b.args?.id,client);
+   if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');
+   stopping=this.active.has(target.id);
+  }
   const job=this.scheduler.check(client.id,b.op,Buffer.byteLength(JSON.stringify(b)));
   if(!stopping)this.checkCapacity();
   const defaultTimeout=b.op==='record.start'?(Number(b.args?.durationSeconds||600)*1000+30000):120000;
