@@ -5,6 +5,7 @@ const {ROOT,argv,fail,atomic,read,sha,hashFile,equal,body,envelope,send}=require
 const {normalizeDeviceId}=require('./device-id');
 const {loadConfig}=require('./server-config');
 const {requestApproval,clientName,TEMPORARY_IDLE_MS}=require('./pairing');
+const {SubmissionStore}=require('./submission-store');
 const {TaskEvents}=require('./task-events');
 const {ServerStreams}=require('./server-streams');
 const {ForwardServer}=require('./forward-server');
@@ -33,7 +34,8 @@ class Bridge {
    this.tasks.set(t.id,t);
    if(interrupted || normalizeDeviceId(t.deviceId)!==t.deviceId)this.save(t);
   }
-  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.cleanup();},1000);this.timer.unref();
+  this.submissions=new SubmissionStore(this.dir,this.tasks);
+  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.cleanup();this.submissions.sweep();},1000);this.timer.unref();
  }
  save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.taskEvents.publish(t);}
  audit(event){fs.appendFileSync(path.join(this.dir,'audit.jsonl'),JSON.stringify({...event,deviceId:this.config.deviceId,time:new Date().toISOString()})+'\n');}
@@ -49,21 +51,27 @@ class Bridge {
  async submit(client,b){
   if(typeof b.op!=='string'||!b.op)throw fail('INVALID_ARGUMENT','Task operation required');
   if(b.op==='connection.approve')throw fail('INTERNAL_OPERATION','Connection approval is initiated only by the server pairing flow',403);
-  if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
   let submissionHash;
   if(b.submissionId!==undefined){
    if(typeof b.submissionId!=='string'||!/^[a-f0-9-]{36}$/i.test(b.submissionId))throw fail('INVALID_SUBMISSION_ID','submissionId must be a UUID');
    submissionHash=sha(JSON.stringify({op:b.op,args:b.args||{},timeoutMs:b.timeoutMs}));
-   const existing=[...this.tasks.values()].find(t=>t.clientId===client.id&&t.submissionId===b.submissionId);
-   if(existing){if(existing.submissionHash!==submissionHash)throw fail('SUBMISSION_CONFLICT','Submission ID was already used with different arguments',409);return existing;}
+   const existing=this.submissions.lookup(client.id,b.submissionId,submissionHash);
+   if(existing)return existing;
   }
+  if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
   this.cleanup();if(this.artifactBytes()>=this.config.maxArtifactBytes)throw fail('ARTIFACT_SPACE_EXHAUSTED','Task storage quota exhausted',507);
   const defaultTimeout=b.op==='record.start'?(Number(b.args?.durationSeconds||600)*1000+30000):120000;
   const timeoutMs=Number(b.timeoutMs||b.args?.timeoutMs||defaultTimeout);if(!Number.isFinite(timeoutMs)||timeoutMs<1||timeoutMs>24*3600*1000)throw fail('INVALID_TIMEOUT','Timeout must be 1..86400000 ms');
-  const id=crypto.randomUUID(),dir=path.join(this.dir,'tasks',id);fs.mkdirSync(dir);
+  const id=crypto.randomUUID(),dir=path.join(this.dir,'tasks',id);
   const t={id,taskId:id,requestId:id,deviceId:this.config.deviceId,clientId:client.id,op:b.op,status:'accepted',createdAt:new Date().toISOString(),durationMs:0,artifacts:[],error:null};
   if(b.submissionId!==undefined){t.submissionId=b.submissionId;t.submissionHash=submissionHash;}
-  this.tasks.set(id,t);this.save(t);const controller=new AbortController();this.active.set(id,{controller,dir});this.leases.set(client.id,Date.now());
+  this.submissions.reserve(t);
+  try{this.save(t);}catch(e){
+   t.status='unknown';t.error={code:'REQUEST_OUTCOME_UNKNOWN',message:'Could not persist task acceptance'};
+   this.submissions.remove(t,()=>{});
+   throw e;
+  }
+  this.tasks.set(id,t);const controller=new AbortController();this.active.set(id,{controller,dir});this.leases.set(client.id,Date.now());
   setImmediate(async()=>{
    if(controller.signal.aborted){t.status='cancelled';t.endedAt=new Date().toISOString();t.error={code:'CANCELLED',message:'Cancelled before execution'};this.active.delete(id);this.save(t);return;}
    t.status='running';t.startedAt=new Date().toISOString();this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:'running'});
@@ -77,7 +85,11 @@ class Bridge {
   });return t;
  }
  artifactBytes(){let total=0;for(const t of this.tasks.values()){const dir=path.join(this.dir,'tasks',t.id);try{for(const f of fs.readdirSync(dir))total+=fs.statSync(path.join(dir,f)).size;}catch{}}return total;}
- cleanup(){let size=this.artifactBytes();const terminal=[...this.tasks.values()].filter(t=>!['accepted','running'].includes(t.status)).sort((a,b)=>Date.parse(a.endedAt)-Date.parse(b.endedAt));for(const t of terminal){if(Date.now()-Date.parse(t.endedAt)<this.config.retentionHours*3600*1000&&size<this.config.maxArtifactBytes)continue;const dir=path.join(this.dir,'tasks',t.id);let bytes=0;try{for(const f of fs.readdirSync(dir))bytes+=fs.statSync(path.join(dir,f)).size;fs.rmSync(dir,{recursive:true,force:true});this.tasks.delete(t.id);size-=bytes;}catch{}}}
+ cleanup(){let size=this.artifactBytes();const terminal=[...this.tasks.values()].filter(t=>!['accepted','running'].includes(t.status)).sort((a,b)=>Date.parse(a.endedAt)-Date.parse(b.endedAt));for(const t of terminal){if(Date.now()-Date.parse(t.endedAt)<this.config.retentionHours*3600*1000&&size<this.config.maxArtifactBytes)continue;const dir=path.join(this.dir,'tasks',t.id);let bytes=0;try{for(const f of fs.readdirSync(dir))bytes+=fs.statSync(path.join(dir,f)).size;this.removeTask(t);size-=bytes;}catch{}}}
+ removeTask(t){
+  this.submissions.remove(t,()=>fs.rmSync(path.join(this.dir,'tasks',t.id),{recursive:true,force:true}));
+  this.tasks.delete(t.id);
+ }
  async route(req,res){
   const started=Date.now(),requestId=crypto.randomUUID();let client;
   const respond=(data,status='succeeded',http=200)=>send(res,http,envelope(this.config.deviceId,data,status,null,requestId,started));
@@ -129,7 +141,7 @@ class Bridge {
    const events=/^\/v1\/tasks\/([^/]+)\/events$/.exec(u.pathname);
    if(events&&req.method==='GET')return this.taskEvents.subscribe(req,res,this.owned(events[1],client),this,u.searchParams);
    const match=/^\/v1\/tasks\/([^/]+)(?:\/(cancel|output))?$/.exec(u.pathname);
-   if(match){const t=this.owned(match[1],client);if(match[2]==='cancel'&&req.method==='POST'){this.cancel(t);return respond(t);}if(match[2]==='output'){const dir=path.join(this.dir,'tasks',t.id);return respond({stdout:fs.existsSync(path.join(dir,'stdout.live'))?fs.readFileSync(path.join(dir,'stdout.live'),'utf8'):'',stderr:fs.existsSync(path.join(dir,'stderr.live'))?fs.readFileSync(path.join(dir,'stderr.live'),'utf8'):''});}if(req.method==='GET')return respond(t);if(req.method==='DELETE'){if(this.active.has(t.id))throw fail('TASK_ACTIVE','Cancel and wait for task completion before deleting',409);fs.rmSync(path.join(this.dir,'tasks',t.id),{recursive:true,force:true});this.tasks.delete(t.id);return respond({deleted:t.id});}}
+   if(match){const t=this.owned(match[1],client);if(match[2]==='cancel'&&req.method==='POST'){this.cancel(t);return respond(t);}if(match[2]==='output'){const dir=path.join(this.dir,'tasks',t.id);return respond({stdout:fs.existsSync(path.join(dir,'stdout.live'))?fs.readFileSync(path.join(dir,'stdout.live'),'utf8'):'',stderr:fs.existsSync(path.join(dir,'stderr.live'))?fs.readFileSync(path.join(dir,'stderr.live'),'utf8'):''});}if(req.method==='GET')return respond(t);if(req.method==='DELETE'){if(this.active.has(t.id))throw fail('TASK_ACTIVE','Cancel and wait for task completion before deleting',409);this.removeTask(t);return respond({deleted:t.id});}}
    if(u.pathname==='/v1/directories'){
     if(req.method==='POST'){const b=await body(req);if(typeof b.path!=='string'||!path.isAbsolute(b.path))throw fail('INVALID_PATH','Absolute directory path required');await fs.promises.mkdir(b.path,{recursive:true});return respond({path:b.path});}
     if(req.method==='GET'){const p=this.filePath(u);const entries=await fs.promises.readdir(p,{withFileTypes:true});return respond({path:p,entries:await Promise.all(entries.filter(e=>!e.isSymbolicLink()).map(async e=>({name:e.name,type:e.isDirectory()?'directory':'file',size:(await fs.promises.stat(path.join(p,e.name))).size}))) });}
