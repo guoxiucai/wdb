@@ -48,7 +48,7 @@ class Bridge {
  isApproved(c){return c.remembered!==false||Date.now()-(this.temporaryClients.get(c.id)||0)<(this.options.temporaryIdleMs||TEMPORARY_IDLE_MS);}
  approve(c,remember){c.remembered=remember;c.approvedAt=new Date().toISOString();if(remember)this.temporaryClients.delete(c.id);else this.temporaryClients.set(c.id,Date.now());this.persistClients();}
  auth(req,refreshLease=true){const c=this.identify(req);if(!this.isApproved(c)){this.temporaryClients.delete(c.id);throw fail('PAIRING_REQUIRED','Temporary authorization ended. Run connect to request approval on the server again.',401);}if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());if(refreshLease)this.leases.set(c.id,Date.now());let sockets=this.clientSockets.get(c.id);if(!sockets){sockets=new Set();this.clientSockets.set(c.id,sockets);}if(!sockets.has(req.socket)){sockets.add(req.socket);req.socket.once('close',()=>{sockets.delete(req.socket);if(sockets.size===0)this.clientSockets.delete(c.id);});}return c;}
- owned(id,client){const t=this.tasks.get(id);if(!t||t.clientId!==client.id)throw fail('TASK_NOT_FOUND','Task not found for this client',404);return this.store.detail(t);}
+ owned(id,client){const t=this.tasks.get(id);if(!t||t.clientId!==client.id)throw fail('TASK_NOT_FOUND','Task not found for this client',404);return t;}
  cancel(t,reason='CANCEL_REQUESTED'){const a=this.active.get(t.id);if(!a)return;fs.writeFileSync(path.join(a.dir,'cancel'),reason);a.controller.abort();t.cancelRequested=true;t.cancelReason=reason;this.save(t);}
  async submit(client,b){
   if(typeof b.op!=='string'||!b.op)throw fail('INVALID_ARGUMENT','Task operation required');
@@ -58,7 +58,7 @@ class Bridge {
    if(typeof b.submissionId!=='string'||!/^[a-f0-9-]{36}$/i.test(b.submissionId))throw fail('INVALID_SUBMISSION_ID','submissionId must be a UUID');
    submissionHash=sha(JSON.stringify({op:b.op,args:b.args||{},timeoutMs:b.timeoutMs}));
    const existing=this.submissions.lookup(client.id,b.submissionId,submissionHash);
-   if(existing)return this.tasks.has(existing.id)?this.owned(existing.id,client):existing;
+   if(existing)return this.tasks.has(existing.id)?this.store.detail(this.owned(existing.id,client)):existing;
   }
   if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
   this.cleanup();if(this.store.unmeasured.size)throw fail('ARTIFACT_ACCOUNTING_FAILED','Task storage usage is unavailable',507);
@@ -150,9 +150,9 @@ class Bridge {
    if(u.pathname==='/v1/tasks'&&req.method==='POST')return respond(await this.submit(client,await body(req)),'accepted',202);
    if(u.pathname==='/v1/tasks'&&req.method==='GET')return respond(this.store.list(client.id));
    const events=/^\/v1\/tasks\/([^/]+)\/events$/.exec(u.pathname);
-   if(events&&req.method==='GET')return this.taskEvents.subscribe(req,res,this.owned(events[1],client),this,u.searchParams);
+   if(events&&req.method==='GET')return this.taskEvents.subscribe(req,res,this.store.detail(this.owned(events[1],client)),this,u.searchParams);
    const match=/^\/v1\/tasks\/([^/]+)(?:\/(cancel|output))?$/.exec(u.pathname);
-   if(match){const t=this.owned(match[1],client);if(match[2]==='cancel'&&req.method==='POST'){this.cancel(t);return respond(t);}if(match[2]==='output'){const dir=path.join(this.dir,'tasks',t.id);return respond({stdout:fs.existsSync(path.join(dir,'stdout.live'))?fs.readFileSync(path.join(dir,'stdout.live'),'utf8'):'',stderr:fs.existsSync(path.join(dir,'stderr.live'))?fs.readFileSync(path.join(dir,'stderr.live'),'utf8'):''});}if(req.method==='GET')return respond(t);if(req.method==='DELETE'){if(this.active.has(t.id))throw fail('TASK_ACTIVE','Cancel and wait for task completion before deleting',409);this.removeTask(t);return respond({deleted:t.id});}}
+   if(match){const t=this.owned(match[1],client);if(match[2]==='cancel'&&req.method==='POST'){this.cancel(t);return respond(this.store.detail(t));}if(match[2]==='output'){const dir=path.join(this.dir,'tasks',t.id);return respond({stdout:fs.existsSync(path.join(dir,'stdout.live'))?fs.readFileSync(path.join(dir,'stdout.live'),'utf8'):'',stderr:fs.existsSync(path.join(dir,'stderr.live'))?fs.readFileSync(path.join(dir,'stderr.live'),'utf8'):''});}if(req.method==='GET')return respond(this.store.detail(t));if(req.method==='DELETE'){if(this.active.has(t.id))throw fail('TASK_ACTIVE','Cancel and wait for task completion before deleting',409);this.removeTask(t);return respond({deleted:t.id});}}
    if(u.pathname==='/v1/directories'){
     if(req.method==='POST'){const b=await body(req);if(typeof b.path!=='string'||!path.isAbsolute(b.path))throw fail('INVALID_PATH','Absolute directory path required');await fs.promises.mkdir(b.path,{recursive:true});return respond({path:b.path});}
     if(req.method==='GET'){const p=this.filePath(u);const entries=await fs.promises.readdir(p,{withFileTypes:true});return respond({path:p,entries:await Promise.all(entries.filter(e=>!e.isSymbolicLink()).map(async e=>({name:e.name,type:e.isDirectory()?'directory':'file',size:(await fs.promises.stat(path.join(p,e.name))).size}))) });}
