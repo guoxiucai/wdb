@@ -217,7 +217,15 @@ test('real user helper preserves shell work across disconnect and cancels on exp
     const file = path.join(dir, 'tasks', noisy.id, name);
     return sum + (fs.existsSync(file) ? fs.statSync(file).size : 0);
   }, 0);
-  assert.ok(liveBytes <= 1024 * 1024, `Saved live output exceeded cap: ${liveBytes}`);
+  assert.ok(liveBytes <= 1024 * 1024, 'Saved live output exceeded cap');
+  assert.equal(fs.readFileSync(path.join(dir,'tasks',noisy.id,'stdout.live'),'utf8'),noisyFinal.data.stdout);
+  bridge.config.maxOutputBytes=5;
+  const limited=await submit("[Console]::Write('中中')");
+  const final=await completed(limited.id);
+  assert.equal(final.data.stdout,'中');
+  assert.equal(final.data.truncated,true);
+  const output=await request(port,'GET','/v1/tasks/'+limited.id+'/output',undefined,client.token);
+  assert.equal(output.body.data.stdout,final.data.stdout);
 });
 
 test('cancelling accepted or already-aborted work prevents process side effects', async t => {

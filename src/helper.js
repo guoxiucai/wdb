@@ -18,8 +18,14 @@ const server=http.createServer(async(req,res)=>{
   if(!dir.startsWith(base))throw fail('INVALID_TASK_DIRECTORY','Task directory outside service data');
   const controller=new AbortController();const timer=setInterval(()=>{if(fs.existsSync(path.join(dir,'cancel')))controller.abort();},100);
   res.once('close',()=>{if((b.op?.startsWith('input.')||b.op==='connection.approve')&&!res.writableEnded){fs.writeFileSync(path.join(dir,'cancel'),'CONTROL_CONNECTION_LOST');controller.abort();}});
-  let outputBytes=0;const maxOutput=1024*1024;
-  try {const data=await runOperation(b.op,b.args||{},{id:b.taskId,dir,timeoutMs:b.timeoutMs||120000,maxArtifactBytes:b.maxArtifactBytes,signal:controller.signal,onOutput:(stream,text)=>{const available=maxOutput-outputBytes;if(available>0){const bytes=Buffer.from(text).subarray(0,available);fs.appendFileSync(path.join(dir,stream+'.live'),bytes);outputBytes+=bytes.length;}}},{isHelper:true});send(res,200,{ok:true,data});}finally{clearInterval(timer);}
+  const maxOutput=Number.isSafeInteger(b.maxOutput)&&b.maxOutput>0?b.maxOutput:1024**2;
+  try {
+   const data=await runOperation(b.op,b.args||{},{id:b.taskId,dir,timeoutMs:b.timeoutMs||120000,
+    maxArtifactBytes:b.maxArtifactBytes,maxOutput,signal:controller.signal,
+    onOutput:(stream,text)=>fs.appendFileSync(path.join(dir,stream+'.live'),text)
+   },{isHelper:true});
+   send(res,200,{ok:true,data});
+  }finally{clearInterval(timer);}
  }catch(e){send(res,e.statusCode||500,{ok:false,error:{code:e.code||'INTERNAL_ERROR',message:e.message,details:e.details,artifacts:e.artifacts}});}
 });
 streams.attach(server);

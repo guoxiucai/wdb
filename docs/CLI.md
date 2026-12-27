@@ -51,7 +51,15 @@ Flutter 应用使用 `wdb flutter info|isolates|observe|tree|find|properties|wai
 
 常规命令支持 `--json`，stdout 只有最终 JSON，文件进度及重连提示输出到 stderr。JSON 信封包含 `requestId`、`deviceId`、`status`、`error`、`durationMs`、`artifacts` 和 `data`。任务对象在 `data` 内，任务结果在其中的 `data`。失败退出码为 1，成功/接受退出码为 0。`reboot_required` 表示需重启，不自动重启设备。`logs ... --follow --json` 和 `devices --watch --json` 按行输出事件/快照及最终结束结果。无脚本的 `shell` 是交互终端，不接受 JSON；`forward` / `reverse --json` 输出生命周期 NDJSON，见 [交互与转发](STREAMING.md)。
 
-默认提交任务后轮询至结束，`--detach` 在接受任务后返回任务 ID。`--timeout <毫秒>` 设置服务端执行超时；`--wait-timeout <毫秒>` 只限制客户端等待。超时或连接错误不能证明操作没有发生，应查询任务或重新观察界面，禁止盲目重复点击、安装、触摸回放。
+支持独立提交记录的服务端在任务正文到期、因配额清理或手动删除后，继续保留最小去重记录至少 24 小时。原客户端在此期间以相同提交 ID 和内容恢复时，会收到原任务 ID、`unknown` 和 `REQUEST_OUTCOME_UNKNOWN`，不会再次派发。不同内容仍报 `SUBMISSION_CONFLICT`。这不恢复已删除的正文。请保留默认的 60 秒重连预算，超过保留窗口不能依赖历史去重。重新运行一条 CLI 命令会生成新提交 ID。
+
+`task list` 正常返回完整任务。若结果将超过 v1 JSON 容量，新服务端在 `data` 和各行标记 `detailsOmitted: true`，保留任务 ID 和状态。用 `task get <id>` 按需获取详情。如果摘要也超过上限，则返回 `RESPONSE_TOO_LARGE`。
+
+批处理 shell 的 stdout 和 stderr 共用服务端 `maxOutputBytes` 额度，默认 1 MiB。实时输出与终态保留同一段完整 UTF-8 前缀，超过额度时 `truncated` 为 true。大型结构化查询遇到 `STRUCTURED_OUTPUT_TRUNCATED` 时，缩小只读查询的范围或深度。有副作用的动作先核对结果。
+
+默认提交任务后等待至结束，`--detach` 在接受任务后返回任务 ID。`--timeout <毫秒>` 设置服务端执行超时；`--wait-timeout <毫秒>` 只限制客户端等待。超时或连接错误不能证明操作没有发生，应查询任务或重新观察界面，禁止盲目重复点击、安装、触摸回放。
+
+Windows 和 macOS 旧版 CLI 沿用 v1 请求、SSE 字节偏移和 WSS 握手，无需新参数。Mac 实机交接时，分别用旧、新 CLI 对同一台测试服务检查大列表转摘要、按 ID 取回中文输出、断线后查询和双向 TCP 半关闭，记录两端构建 SHA。只在本机回环验证的结果不能代替跨机验收。
 
 ```powershell
 .\bin\wdb.cmd task list --json
