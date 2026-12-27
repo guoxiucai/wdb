@@ -13,12 +13,14 @@ async function native(op,args,ctx){
   const abort=()=>fs.writeFileSync(cancelFile,'cancel');ctx.signal?.addEventListener('abort',abort,{once:true});
   let timedOut=false;const deadline=setTimeout(()=>{timedOut=true;abort();},ctx.timeoutMs);
   try {
-    const r=await execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(ROOT,'native','desktop.ps1'),'-RequestFile',request],{timeoutMs:ctx.timeoutMs+5000});
+    const r=await execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(ROOT,'native','desktop.ps1'),'-RequestFile',request],{timeoutMs:ctx.timeoutMs+5000,structured:true});
     if(r.timedOut||timedOut)throw fail('TIMEOUT','Native operation timed out; observe before retrying');
-    let result;try{result=JSON.parse(r.stdout.replace(/^\uFEFF/,''));}catch{throw fail('NATIVE_ERROR',r.stderr||r.stdout||'Native bridge produced no JSON');}
+    let result;try{result=JSON.parse(r.stdout.replace(/^\uFEFF/,''));}catch{throw fail('NATIVE_ERROR','Native bridge produced invalid JSON');}
     if(!result.ok)throw fail(result.error?.code||'NATIVE_ERROR',result.error?.message||'Native operation failed');return result.data;
   } catch(e){if(fs.existsSync(traceFile))e.artifacts=[{path:traceFile,type:'application/x-ndjson',size:fs.statSync(traceFile).size}];throw e;}
-  finally {clearTimeout(deadline);ctx.signal?.removeEventListener('abort',abort);}
+  finally {clearTimeout(deadline);ctx.signal?.removeEventListener('abort',abort);
+    for(const file of [request,cancelFile])try{fs.rmSync(file,{force:true});}catch(e){console.warn('WDB_NATIVE_TEMP_CLEANUP_FAILED',e.code);}
+  }
 }
 async function helperRequest(op,args,ctx,config){
  if(ctx.signal?.aborted)throw fail('CANCELLED','Operation cancelled before execution');
@@ -30,7 +32,7 @@ async function helperRequest(op,args,ctx,config){
      res.setEncoding('utf8');let raw='',bytes=0;res.on('data',c=>{raw+=c;bytes+=Buffer.byteLength(c);if(bytes>16*1024*1024)res.destroy(fail('HELPER_RESPONSE_TOO_LARGE','Desktop helper JSON exceeds 16 MiB'));});res.on('error',reject);res.on('end',()=>{try{const r=JSON.parse(raw);if(!r.ok)throw Object.assign(fail(r.error.code,r.error.message),{details:r.error.details,artifacts:r.error.artifacts});resolve(r.data);}catch(e){reject(e);}});
    });
    req.on('error',e=>reject(Object.assign(fail('DESKTOP_HELPER_UNAVAILABLE',e.message),{causeCode:e.code})));req.setTimeout(ctx.timeoutMs+15000,()=>req.destroy(new Error('Desktop helper timeout')));
-   req.end(JSON.stringify({op,args,taskId:ctx.id,dir:ctx.dir,timeoutMs:Math.max(1,ctx.timeoutMs-(Date.now()-started)),maxArtifactBytes:ctx.maxArtifactBytes}));
+   req.end(JSON.stringify({op,args,taskId:ctx.id,dir:ctx.dir,timeoutMs:Math.max(1,ctx.timeoutMs-(Date.now()-started)),maxArtifactBytes:ctx.maxArtifactBytes,maxOutput:ctx.maxOutput}));
  });}catch(e){
    if(ctx.signal?.aborted)throw fail('CANCELLED','Operation cancelled while waiting for the desktop helper');
    // Connection refused means the local helper could not have accepted this request.
@@ -45,9 +47,9 @@ async function shell(args,ctx){
  const result=await powershell(args.command,{cwd:args.cwd,env:args.env,timeoutMs:ctx.timeoutMs,signal:ctx.signal,onOutput:ctx.onOutput,maxOutput:ctx.maxOutput});
  return {...result,...identity,requestedIdentity:args.admin?'administrator':'logged-in-user'};
 }
-async function executionIdentity(){const r=await powershell('$i=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=New-Object Security.Principal.WindowsPrincipal($i); @{identity=$i.Name;isElevated=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress',{timeoutMs:10000});if(r.exitCode!==0)throw fail('IDENTITY_QUERY_FAILED',r.stderr);return JSON.parse(r.stdout);}
+async function executionIdentity(){const r=await powershell('$i=[Security.Principal.WindowsIdentity]::GetCurrent(); $p=New-Object Security.Principal.WindowsPrincipal($i); @{identity=$i.Name;isElevated=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress',{timeoutMs:10000,structured:true});if(r.exitCode!==0)throw fail('IDENTITY_QUERY_FAILED',r.stderr);return JSON.parse(r.stdout);}
 async function installedApps(){
- const r=await powershell("$keys=@('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object DisplayName | ForEach-Object { [ordered]@{id=$_.PSPath;scope=$(if($_.PSPath -like '*HKEY_CURRENT_USER*'){'user'}else{'machine'});name=$_.DisplayName;version=$_.DisplayVersion;publisher=$_.Publisher;installLocation=$_.InstallLocation;uninstallString=$_.UninstallString;quietUninstallString=$_.QuietUninstallString} }) | ConvertTo-Json -Depth 5 -Compress");
+ const r=await powershell("$keys=@('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object DisplayName | ForEach-Object { [ordered]@{id=$_.PSPath;scope=$(if($_.PSPath -like '*HKEY_CURRENT_USER*'){'user'}else{'machine'});name=$_.DisplayName;version=$_.DisplayVersion;publisher=$_.Publisher;installLocation=$_.InstallLocation;uninstallString=$_.UninstallString;quietUninstallString=$_.QuietUninstallString} }) | ConvertTo-Json -Depth 5 -Compress",{structured:true});
  if(r.exitCode!==0)throw fail('APPS_QUERY_FAILED',r.stderr);const value=JSON.parse(r.stdout||'[]');return {apps:Array.isArray(value)?value:value?[value]:[]};
 }
 async function install(op,args,ctx){
@@ -62,7 +64,7 @@ async function install(op,args,ctx){
  if(!Array.isArray(params))throw fail('SILENT_ARGUMENTS_REQUIRED','Explicit silent argument array required (may be empty only if known supported)');
  let exe=file,argv=params;
  if(path.extname(file).toLowerCase()==='.msi'){exe='msiexec.exe';argv=[op==='apps.uninstall'?'/x':'/i',file,'/qn','/norestart',...params];}
- const result=await execute(exe,argv,{cwd:args.cwd,timeoutMs:ctx.timeoutMs,signal:ctx.signal});
+ const result=await execute(exe,argv,{cwd:args.cwd,timeoutMs:ctx.timeoutMs,signal:ctx.signal,maxOutput:ctx.maxOutput});
  return {...result,...identity,scope:args.scope||'machine',installerStatus:result.timedOut?'needs_manual_intervention':result.exitCode===0?'succeeded':[1641,3010].includes(result.exitCode)?'reboot_required':'failed',rebootRequested:false};
 }
 async function logFile(args){
@@ -79,7 +81,7 @@ async function eventLogs(args){
  const limit=Math.min(Math.max(Number(args.limit)||100,1),1000),offset=Math.max(0,Number(args.offset)||0);if(offset>10000)throw fail('INVALID_OFFSET','Maximum event offset is 10000');
  let filter='@{LogName='+psQuote(log);if(args.startTime)filter+=';StartTime=[datetime]'+psQuote(args.startTime);if(args.endTime)filter+=';EndTime=[datetime]'+psQuote(args.endTime);if(args.source)filter+=';ProviderName='+psQuote(args.source);if(args.level)filter+=';Level='+Number(args.level);if(args.eventId)filter+=';Id='+Number(args.eventId);filter+='}';
  const script='$ErrorActionPreference="Stop"; try { @(Get-WinEvent -FilterHashtable '+filter+' -MaxEvents '+(limit+offset)+' | Select-Object -Skip '+offset+' -First '+limit+' | Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,RecordId,Message) | ConvertTo-Json -Depth 5 -Compress } catch { if ($_.FullyQualifiedErrorId -like "NoMatchingEventsFound*") { "[]" } else { throw } }';
- const r=await powershell(script,{timeoutMs:30000});if(r.exitCode!==0)throw fail('EVENT_LOG_FAILED',r.stderr);let entries=JSON.parse(r.stdout||'[]');entries=Array.isArray(entries)?entries:entries?[entries]:[];const fetched=entries.length;if(args.keyword)entries=entries.filter(e=>e.Message?.includes(args.keyword));return {entries,nextOffset:fetched===limit?offset+limit:null};
+ const r=await powershell(script,{timeoutMs:30000,structured:true});if(r.exitCode!==0)throw fail('EVENT_LOG_FAILED',r.stderr);let entries=JSON.parse(r.stdout||'[]');entries=Array.isArray(entries)?entries:entries?[entries]:[];const fetched=entries.length;if(args.keyword)entries=entries.filter(e=>e.Message?.includes(args.keyword));return {entries,nextOffset:fetched===limit?offset+limit:null};
 }
 async function runOperation(op,args,ctx,config={}){
  if(ctx.signal?.aborted)throw fail('CANCELLED','Operation cancelled before execution');

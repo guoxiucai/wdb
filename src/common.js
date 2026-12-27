@@ -12,20 +12,55 @@ function sha(value) { return crypto.createHash('sha256').update(value).digest('h
 async function hashFile(file) { const h=crypto.createHash('sha256'); for await (const chunk of fs.createReadStream(file)) h.update(chunk); return h.digest('hex'); }
 function equal(a,b) { const x=Buffer.from(String(a)),y=Buffer.from(String(b)); return x.length===y.length && crypto.timingSafeEqual(x,y); }
 function powershell(script, options={}) {
-  return execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',Buffer.from('[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; '+script,'utf16le').toString('base64')], options);
+  return execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',Buffer.from('[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '+script,'utf16le').toString('base64')], options);
 }
+// Leave framing/identity space in the 16 MiB helper response. Text and JSON
+// have different contracts: a text prefix is valid, a partial JSON value isn't.
+const STRUCTURED_BYTES=15*1024**2;
 function execute(exe,args,options={}) { return new Promise((resolve,reject)=>{
   if(options.signal?.aborted){resolve({stdout:'',stderr:'',exitCode:null,durationMs:0,truncated:false,timedOut:false,cancelled:true,pid:null});return;}
   const started=Date.now(); let stdout='',stderr='',truncated=false,timedOut=false,cancelled=false;
   const child=spawn(exe,args,{windowsHide:true,cwd:options.cwd,env:{...process.env,...options.env},stdio:['pipe','pipe','pipe']});
-  const max=options.maxOutput || 1024*1024;
-  const add=(kind,chunk)=> { const s=chunk.toString('utf8'); options.onOutput?.(kind,s); if(kind==='stdout'){ if(Buffer.byteLength(stdout)+Buffer.byteLength(s)<=max)stdout+=s; else truncated=true;} else {if(Buffer.byteLength(stderr)+Buffer.byteLength(s)<=max)stderr+=s;else truncated=true;} };
+  let remaining=options.structured?STRUCTURED_BYTES:(options.maxOutput||1024**2);
+  const checkWire=!options.structured&&remaining*6>STRUCTURED_BYTES;
+  let wire=STRUCTURED_BYTES,outputError;
+  const add=(kind,s)=>{
+    if(truncated||!s)return;
+    const bytes=Buffer.byteLength(s);
+    if(bytes>remaining){
+      const buffer=Buffer.from(s);
+      let end=remaining;
+      while(end>0&&(buffer[end]&0xc0)===0x80)end--;
+      s=buffer.toString('utf8',0,end);
+      truncated=true;
+    }
+    remaining-=bytes;
+    if(checkWire){
+      const encoded=Buffer.byteLength(JSON.stringify(s))-2;
+      if(encoded>wire){
+        let end=0;
+        for(const char of s){
+          wire-=Buffer.byteLength(JSON.stringify(char))-2;
+          if(wire<0)break;
+          end+=char.length;
+        }
+        s=s.slice(0,end);
+        truncated=true;
+      }else wire-=encoded;
+    }
+    if(!s)return;
+    try{options.onOutput?.(kind,s);}catch(e){outputError=e;truncated=true;return;}
+    if(kind==='stdout')stdout+=s;else stderr+=s;
+  };
   child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');child.stdout.on('data',x=>add('stdout',x));child.stderr.on('data',x=>add('stderr',x));
   const kill=()=>{ if(process.platform==='win32') spawn('taskkill',['/pid',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});else child.kill('SIGKILL'); };
   const timer=setTimeout(()=>{timedOut=true;kill();},options.timeoutMs || 120000);
   const abort=()=>{cancelled=true;kill();}; options.signal?.addEventListener('abort',abort,{once:true});
   let drainTimer,finished=false;
-  const finish=code=>{if(finished)return;finished=true;clearTimeout(timer);clearTimeout(drainTimer);options.signal?.removeEventListener('abort',abort);resolve({stdout,stderr,exitCode:code,durationMs:Date.now()-started,truncated,timedOut,cancelled,pid:child.pid});};
+  const finish=code=>{if(finished)return;finished=true;clearTimeout(timer);clearTimeout(drainTimer);options.signal?.removeEventListener('abort',abort);
+    if(outputError)return reject(outputError);
+    if(options.structured&&truncated&&!timedOut&&!cancelled)return reject(fail('STRUCTURED_OUTPUT_TRUNCATED','Structured result exceeds 15 MiB or output did not drain. Narrow the query before trying again.'));
+    resolve({stdout,stderr,exitCode:code,durationMs:Date.now()-started,truncated,timedOut,cancelled,pid:child.pid});};
   child.once('error',e=>{clearTimeout(timer);clearTimeout(drainTimer);options.signal?.removeEventListener('abort',abort);reject(e);});
   child.once('exit',code=>{drainTimer=setTimeout(()=>{truncated=true;child.stdout.destroy();child.stderr.destroy();finish(code);},250);});
   child.once('close',finish);

@@ -78,9 +78,14 @@ class Bridge {
   setImmediate(async()=>{
    if(controller.signal.aborted){t.status='cancelled';t.endedAt=new Date().toISOString();t.error={code:'CANCELLED',message:'Cancelled before execution'};this.active.delete(id);this.save(t);return;}
    t.status='running';t.startedAt=new Date().toISOString();this.save(t);this.audit({requestId:id,clientId:client.id,op:t.op,status:'running'});
-   let outputBytes=0;
    try{
-    const data=await runOperation(t.op,b.args||{},{id,dir,signal:controller.signal,timeoutMs,maxArtifactBytes:Math.max(1,this.config.maxArtifactBytes-this.artifactBytes()),maxOutput:this.config.maxOutputBytes,onOutput:(kind,s)=>{const available=this.config.maxOutputBytes-outputBytes;if(available>0){const buffer=Buffer.from(s).subarray(0,available);fs.appendFileSync(path.join(dir,kind+'.live'),buffer);outputBytes+=buffer.length;this.taskEvents.output(t,kind,buffer);}}},{helperSecret:this.helperSecret,helperPort:this.config.helperPort});
+    const data=await runOperation(t.op,b.args||{},{id,dir,signal:controller.signal,timeoutMs,
+     maxArtifactBytes:Math.max(1,this.config.maxArtifactBytes-this.artifactBytes()),maxOutput:this.config.maxOutputBytes,
+     onOutput:(kind,text)=>{
+      fs.appendFileSync(path.join(dir,kind+'.live'),text);
+      this.taskEvents.output(t,kind,text);
+     }
+    },{helperSecret:this.helperSecret,helperPort:this.config.helperPort});
     t.data=data;t.artifacts=data?.artifacts||[];t.status=data?.timedOut?'timed_out':data?.cancelled||controller.signal.aborted?'cancelled':data?.installerStatus||((data?.exitCode!=null&&data.exitCode!==0)?'failed':'succeeded');
     if(t.status==='failed')t.error={code:'PROCESS_FAILED',message:'Process exited with code '+data.exitCode};if(t.status==='timed_out')t.error={code:'TIMEOUT',message:'Operation timed out; inspect current state before retrying'};
    }catch(e){t.status=controller.signal.aborted||e.code==='CANCELLED'?'cancelled':e.code==='TIMEOUT'?'timed_out':'failed';t.error={code:e.code||'OPERATION_FAILED',message:e.message,...(e.details?{details:e.details}:{})};t.artifacts=e.artifacts||[];}
