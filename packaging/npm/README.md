@@ -1,5 +1,7 @@
 # WDB CLI
 
+**CLI v0.1.3** 支持用 `wdb task list --limit 50 --json` 分页查询任务摘要，订阅日志时可与支持增量传输的服务端协商，只接收后续变化。
+
 Windows/macOS 共享的纯 JavaScript 客户端。需要先安装 Node **>=22.0.0**（[官方安装指引](https://nodejs.org/)）。此包不携带或下载 Node，不安装 Windows 服务，也没有 install/postinstall hooks。
 
 安装：`npm install -g @tsingwill/wdb`。安装后运行 `wdb --version`。

@@ -84,6 +84,8 @@ Skill 指导 Agent 先查询窗口和控件，再执行操作，最后重新观�
 
 #### 客户端 CLI
 
+**CLI v0.1.3** 支持用 `wdb task list --limit 50 --json` 分页查询任务摘要，订阅日志时可与支持增量传输的服务端协商，只接收后续变化。
+
 Windows 与 macOS 共用一个 npm 包，需要 **Node.js `>=22.0.0`**：
 
 ```sh
