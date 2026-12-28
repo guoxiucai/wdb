@@ -1,0 +1,33 @@
+README.md
+  b009f7f4f0ab3d35 87-88
+packaging/npm/README.md
+  b009f7f4f0ab3d35 3-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "0ec1ba26c6856340d5f3a8adb8981b6029b6f177",
+  "prompts": {
+    "b009f7f4f0ab3d35": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bc24-fbff-7dd0-95e6-8af92fcf8277",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "guoqingwei <guoqingwei@cvte.com>",
+      "messages": [],
+      "total_additions": 4,
+      "total_deletions": 0,
+      "accepted_lines": 4,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/678b3cf5fff7eaf9ae9e2889cc1fe8eac1e7affad3918a24f11cda72cec7f9c3",
+      "token_usage": {
+        "input_tokens": 12372,
+        "output_tokens": 949,
+        "cache_read_tokens": 135154,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
