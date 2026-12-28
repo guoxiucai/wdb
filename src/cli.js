@@ -14,7 +14,7 @@ const DEFAULT_PORT = 18766;
 const ACTIVE = new Set(['accepted', 'queued', 'running']);
 const FAILED = new Set(['failed', 'timeout', 'timed_out', 'cancelled', 'canceled', 'needs_intervention', 'needs_manual_intervention', 'needs_attention', 'unknown', 'interrupted', 'result_unknown']);
 const BOOL_OPTIONS = new Set(['json', 'detach', 'overwrite', 'admin', 'recursive', 'follow', 'watch', 'help', 'version','interactive','local','check','yes','no-skill']);
-const {CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,isTransient}=require('./client-transport');
+const {CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,consumeLogEvents,isTransient}=require('./client-transport');
 const {normalizeDeviceId}=require('./device-id');
 function parseArgv(argv) {
   const positional = [], options = {};
@@ -261,16 +261,48 @@ async function followLogs(device, op, args, options, io, configDir) {
   const interval = numberOption(options['poll-ms'], 1000, '--poll-ms', 100);
   const duration = numberOption(options.duration, Infinity, '--duration', 1);
   const started = Date.now(); let previous = null, stopped = false, count = 0;
-  const seen = new Set();
-  const interrupt = () => { stopped = true; };
+  const seen = new Set(), controller = new AbortController();
+  let deadline;
+  const interrupt = () => { stopped = true; controller.abort(); };
   process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
   function emit(kind, data) {
     count++;
-    if (options.json) io.stdout.write(`${JSON.stringify(makeEnvelope({ kind, ...data }, { deviceId: device.deviceId, status: 'running' }))}\n`);
-    else io.stdout.write(kind === 'content' ? data.text : `${JSON.stringify({ kind, ...data })}\n`);
+    if (options.json) return io.stdout.write(`${JSON.stringify(makeEnvelope({ kind, ...data }, { deviceId: device.deviceId, status: 'running' }))}\n`);
+    return io.stdout.write(kind === 'content' ? data.text : `${JSON.stringify({ kind, ...data })}\n`);
   }
   try {
-    while (!stopped && Date.now() - started < duration) {
+    const health = await discoverServer(device);
+    if (health.data?.logFollow === true) {
+      const { signal } = controller;
+      let nextCheck = 0;
+      const expire = () => {
+        const remaining = duration - (Date.now() - started);
+        if (remaining <= 0) controller.abort();
+        else if (Number.isFinite(duration)) deadline = setTimeout(expire, Math.min(remaining, 2147483647));
+      };
+      expire();
+      try {
+        if (!signal.aborted) await consumeLogEvents(device, { op, args, intervalMs: interval }, {
+          signal, onTick() {
+            if (Date.now() < nextCheck) return;
+            nextCheck = Date.now() + 500;
+            return ensureEnabled(device);
+          },
+          async onEvent(event, {data}) {
+            const {kind, ...values} = data;
+            if (emit(kind, values) === false) await require('node:events').once(io.stdout, 'drain', {signal});
+          }
+        });
+      } catch (e) {
+        if (!signal.aborted && e.code !== 'CLIENT_DISCONNECTED') {
+          if (e.code !== 'ECONNRESET') throw e;
+          let enabled = true;
+          try { await ensureEnabled(device); }
+          catch (state) { if (state.code !== 'CLIENT_DISCONNECTED') throw state; enabled = false; }
+          if (enabled) throw e;
+        }
+      }
+    } else while (!stopped && Date.now() - started < duration) {
       const currentConfig = await readConfig(configDir);
       const savedDevice=currentConfig.devices.find(entry => entry.url === device.url);
       if (!savedDevice || savedDevice.connected === false) break;
@@ -303,7 +335,7 @@ async function followLogs(device, op, args, options, io, configDir) {
       if (!stopped) await sleep(Math.min(interval, Math.max(0, duration - (Date.now() - started))));
     }
     return makeEnvelope({ stopped: true, emitted: count, reason: stopped ? 'interrupted' : Date.now() - started >= duration ? 'duration_limit' : 'disconnected' }, { deviceId: device.deviceId, durationMs: Date.now() - started });
-  } finally { process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
+  } finally { clearTimeout(deadline); controller.abort(); process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }
 }
 async function sha256(file) {
   const hash = crypto.createHash('sha256');
@@ -449,7 +481,8 @@ const HELP = `wdb — Windows Debug Bridge
   wdb shell [--interactive] [--program powershell|cmd|pwsh] [--cwd <dir>] [--admin]
   wdb forward <tcp:listen-port> <tcp:target-port> [--json]
   wdb reverse <tcp:listen-port> <tcp:target-port> [--json]
-  wdb task list|get <id>|wait <id>|cancel <id>|output <id>|delete <id>
+  wdb task list [--limit 1..200] [--cursor <nextCursor>]
+  wdb task get <id>|wait <id>|cancel <id>|output <id>|delete <id>
   wdb push <local-file-or-dir> <remote-path> [--overwrite]
   wdb pull <remote-file> <local-path> [--overwrite]
   wdb pull <remote-dir> <local-dir> --recursive
@@ -471,7 +504,10 @@ Global: --json --device <address|id> --config <dir> --timeout <server-ms>
 Recovery: --reconnect-timeout <ms> (default 60000; 0 disables) --request-timeout <ms>
 Devices: --watch --poll-ms <ms> --probe-timeout <ms> (default 2000)
 Tasks: --detach --wait-timeout <client-ms> --follow --poll-ms <ms>
+  Task pages contain summaries, newest first. Pass nextCursor to --cursor until null.
   If task list reports detailsOmitted, use task get <id>.
+  Queue time counts toward --timeout. Recheck the target after RESOURCE_LIMIT.
+Logs: --follow [--duration <ms>] [--poll-ms <ms>] streams changes, polling on older servers.
   If output is truncated or an outcome is unknown, verify before repeating actions.
 Credentials: macOS ~/Library/Application Support/wdb/client;
   Windows %LOCALAPPDATA%\\wdb\\client (override: --config > WDB_CONFIG).
@@ -563,7 +599,17 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     else throw new CliError('INVALID_ARGUMENT', 'Use clients list or clients revoke <clientId>.');
   } else if (command === 'task') {
     const [action = 'list', id] = words;
-    if (action === 'list') result = await api(device, 'GET', '/v1/tasks');
+    if (action === 'list') {
+      const params = new URLSearchParams();
+      if (options.limit !== undefined || options.cursor !== undefined) {
+        const limit = String(options.limit ?? 50);
+        if (!/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 200 || (options.cursor !== undefined && typeof options.cursor !== 'string')) throw new CliError('INVALID_ARGUMENT', 'Use --limit 1..200 and a cursor returned by task list.');
+        if (!(await discoverServer(device)).data.taskPagination) throw new CliError('FEATURE_UNAVAILABLE', 'Server does not support task pagination. Use task list without options.');
+        params.set('limit', limit);
+        if (options.cursor !== undefined) params.set('cursor', options.cursor);
+      }
+      result = await api(device, 'GET', '/v1/tasks' + (params.size ? '?' + params : ''));
+    }
     else if (!id) throw new CliError('INVALID_ARGUMENT', 'Task ID is required.');
     else if (action === 'get') result = await api(device, 'GET', `/v1/tasks/${encodeURIComponent(id)}`);
     else if (action === 'cancel') result = await api(device, 'POST', `/v1/tasks/${encodeURIComponent(id)}/cancel`, {});

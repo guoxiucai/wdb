@@ -13,7 +13,9 @@ async function native(op,args,ctx){
   const abort=()=>fs.writeFileSync(cancelFile,'cancel');ctx.signal?.addEventListener('abort',abort,{once:true});
   let timedOut=false;const deadline=setTimeout(()=>{timedOut=true;abort();},ctx.timeoutMs);
   try {
-    const r=await execute(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(ROOT,'native','desktop.ps1'),'-RequestFile',request],{timeoutMs:ctx.timeoutMs+5000,structured:true});
+    const exe=path.join(ROOT,'native','bin','DesktopBridge.exe');
+    if(!fs.existsSync(exe))throw fail('DESKTOP_BRIDGE_ERROR','Precompiled desktop bridge is missing. Repair the WDB installation.');
+    const r=await execute(exe,[request],{timeoutMs:ctx.timeoutMs+5000,structured:true});
     if(r.timedOut||timedOut)throw fail('TIMEOUT','Native operation timed out; observe before retrying');
     let result;try{result=JSON.parse(r.stdout.replace(/^\uFEFF/,''));}catch{throw fail('NATIVE_ERROR','Native bridge produced invalid JSON');}
     if(!result.ok)throw fail(result.error?.code||'NATIVE_ERROR',result.error?.message||'Native operation failed');return result.data;
@@ -76,12 +78,28 @@ async function logFile(args){
  const text=bytes.toString(encoding).replace(/^\uFEFF/,'');const lines=args.lines?text.split(/\r?\n/).slice(-Number(args.lines)).join('\n'):text;
  return {path:args.path,text:lines,size:st.size,offset:start,encoding,modifiedAt:st.mtime.toISOString(),fileId:st.ino};
 }
-async function eventLogs(args){
+async function eventLogs(args,signal,follow){
  const log=args.log||'Application';if(!['Application','System','Security'].includes(log))throw fail('INVALID_LOG','Supported logs: Application, System, Security');
  const limit=Math.min(Math.max(Number(args.limit)||100,1),1000),offset=Math.max(0,Number(args.offset)||0);if(offset>10000)throw fail('INVALID_OFFSET','Maximum event offset is 10000');
  let filter='@{LogName='+psQuote(log);if(args.startTime)filter+=';StartTime=[datetime]'+psQuote(args.startTime);if(args.endTime)filter+=';EndTime=[datetime]'+psQuote(args.endTime);if(args.source)filter+=';ProviderName='+psQuote(args.source);if(args.level)filter+=';Level='+Number(args.level);if(args.eventId)filter+=';Id='+Number(args.eventId);filter+='}';
- const script='$ErrorActionPreference="Stop"; try { @(Get-WinEvent -FilterHashtable '+filter+' -MaxEvents '+(limit+offset)+' | Select-Object -Skip '+offset+' -First '+limit+' | Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,RecordId,Message) | ConvertTo-Json -Depth 5 -Compress } catch { if ($_.FullyQualifiedErrorId -like "NoMatchingEventsFound*") { "[]" } else { throw } }';
- const r=await powershell(script,{timeoutMs:30000,structured:true});if(r.exitCode!==0)throw fail('EVENT_LOG_FAILED',r.stderr);let entries=JSON.parse(r.stdout||'[]');entries=Array.isArray(entries)?entries:entries?[entries]:[];const fetched=entries.length;if(args.keyword)entries=entries.filter(e=>e.Message?.includes(args.keyword));return {entries,nextOffset:fetched===limit?offset+limit:null};
+ const cursor=follow?.cursor,skip=cursor===undefined?offset:0;
+ const count=follow?Math.floor(limit)+1:limit;
+ // A lower newest ID indicates a reset. Skip formatting old messages,
+ // including when keyword filtering hid every record in the previous poll.
+ const newer=Number.isSafeInteger(cursor)?'if ($rows.Count -and $rows[0].RecordId -ge '+cursor+') { $rows=@($rows | Where-Object { $_.RecordId -gt '+cursor+' }) }; ':'';
+ const script='$ErrorActionPreference="Stop"; try { $rows=@(Get-WinEvent -FilterHashtable '+filter+' -MaxEvents '+(count+skip)+' | Select-Object -Skip '+skip+' -First '+count+'); '+newer+'$rows | Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,RecordId,Message | ConvertTo-Json -Depth 5 -Compress } catch { if ($_.FullyQualifiedErrorId -like "NoMatchingEventsFound*") { "[]" } else { throw } }';
+ const r=await powershell(script,{timeoutMs:30000,structured:true,signal});
+ if(r.cancelled)throw fail('CANCELLED','Event log query cancelled');
+ if(r.timedOut)throw fail('TIMEOUT','Event log query timed out');
+ if(r.exitCode!==0)throw fail('EVENT_LOG_FAILED',r.stderr);
+ let entries=JSON.parse(r.stdout||'[]');
+ entries=Array.isArray(entries)?entries:entries?[entries]:[];
+ const latest=entries[0]?.RecordId,reset=latest<cursor;
+ if(follow&&!reset&&cursor!==undefined)entries=entries.filter(e=>e.RecordId>cursor);
+ const more=follow?entries.length>limit:entries.length===limit;
+ if(follow)entries=entries.slice(0,limit);
+ if(args.keyword)entries=entries.filter(e=>e.Message?.includes(args.keyword));
+ return {entries,nextOffset:more?skip+limit:null,...(follow?{latest,reset}:{})};
 }
 async function runOperation(op,args,ctx,config={}){
  if(ctx.signal?.aborted)throw fail('CANCELLED','Operation cancelled before execution');
@@ -104,7 +122,7 @@ async function runOperation(op,args,ctx,config={}){
    return install(op,args,ctx);
  }
  if(op==='logs.file')return logFile(args);
- if(op==='logs.events')return eventLogs(args);
+ if(op==='logs.events')return eventLogs(args,ctx.signal);
  if(op==='record.capabilities')return require('./media-capabilities').capabilities(ctx);
  if(op.startsWith('record.'))return recordings.run(op,args,ctx);
  if(desktop){if(op==='screenshot')args={...args,path:path.join(ctx.dir,'screenshot.png')};const data=await native(op,args,ctx);if(op==='screenshot')return {...data,artifacts:[{path:args.path,type:'image/png',size:fs.statSync(args.path).size}]};return data;}

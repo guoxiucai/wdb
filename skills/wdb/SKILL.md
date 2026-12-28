@@ -42,7 +42,11 @@ For desktop tasks:
 
 ## Results, paths and failures
 
-Use `--json` for machine parsing and `--args-file <path>` for structured arguments, touch trajectories, or difficult shell quoting. Successful task submission is `accepted` / `running`; the final task result is obtained by automatic waiting or `task get|wait <id>`. Waiting uses SSE when advertised, with bounded polling fallback on older services. `--follow` streams existing stdout to stderr; ordinary JSON stdout remains a single result. Recover an interrupted stream on the same task, never by resubmitting it. Preserve request/task IDs, device IDs, errors, and artifact paths in validation records.
+Use `--json` for machine parsing and `--args-file <path>` for structured arguments, touch trajectories, or difficult shell quoting. An `accepted` task may still be waiting for a slot. Queue time counts toward the server timeout. On `RESOURCE_LIMIT`, recheck the target before issuing a desktop action. Use automatic waiting or `task get|wait <id>` for the result. Waiting uses SSE when advertised, with polling fallback on older services. `task wait --follow` sends live stdout to stderr in human-readable mode and keeps JSON output to a single final result. Resume an interrupted wait by task ID. Preserve request/task IDs, device IDs, errors, and artifact paths in validation records.
+
+For large histories, check the installed CLI help for `task list --limit`. Request summaries with `task list --limit 50 --json`, pass `data.nextCursor` to `--cursor` until null, and fetch details by ID. Use plain `task list` on older clients or when the server returns `FEATURE_UNAVAILABLE`.
+
+`logs file` and `logs events` with `--follow --json` emit NDJSON events and a final result. Prefer a bounded `--duration` in milliseconds. The CLI negotiates incremental SSE and falls back to polling on older services. On a `gap` or disconnect, check the original file or query the affected time range before drawing conclusions.
 
 On macOS, argument/script/expression files and pull destinations are local Mac paths; JSON `path`/`cwd`, shell commands, CDP endpoints, and VM Service endpoints refer to Windows. Quote PowerShell with single quotes to prevent zsh expansion. Pull screenshots before viewing and retain Windows physical coordinates without Mac Retina scaling. Ctrl+C ends watch/follow; interrupting an ordinary task waiter does not cancel its server task. Use `task cancel` explicitly.
 

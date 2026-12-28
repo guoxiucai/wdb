@@ -121,27 +121,47 @@ async function supportsTaskEvents(device,policy={}){
  if(sessions.get(device)?.taskEvents===undefined)await discoverServer(device,policy);
  return sessions.get(device)?.taskEvents===true;
 }
-async function consumeTaskEvents(device,id,{stdoutOffset,timeoutMs=10000,signal,onEvent,onTick}){
+function consumeTaskEvents(device,id,options){
+ return consumeEvents(device,{...options,id});
+}
+function consumeLogEvents(device,query,options){
+ return consumeEvents(device,{...options,query,timeoutMs:45000});
+}
+async function consumeEvents(device,{id,query,stdoutOffset,timeoutMs=10000,signal,onEvent,onTick}){
  const params=new URLSearchParams();if(stdoutOffset!==undefined)params.set('stdoutOffset',String(stdoutOffset));
  let req;
  try{
-  req=await openRequest(device,'GET',`/v1/tasks/${encodeURIComponent(id)}/events${params.size?'?'+params:''}`,{accept:'text/event-stream'},timeoutMs,signal);
-  const pending=receiveResponse(req);req.end();const response=await pending;
+  const headers={accept:'text/event-stream'};
+  const payload=query?Buffer.from(JSON.stringify(query)):undefined;
+  if(query)Object.assign(headers,{'content-type':'application/json','content-length':payload.length});
+  const url=query?'/v1/logs/follow':'/v1/tasks/'+encodeURIComponent(id)+'/events'+(params.size?'?'+params:'');
+  req=await openRequest(device,query?'POST':'GET',url,headers,timeoutMs,signal);
+  const pending=receiveResponse(req);req.end(payload);const response=await pending;
   if(response.statusCode>=400){await responseJson(response);throw new CliError('INVALID_RESPONSE','Event subscription failed.');}
   if(response.statusCode!==200||!/^text\/event-stream(?:;|$)/i.test(response.headers['content-type']||''))throw new CliError('INVALID_RESPONSE','Expected a task event stream.');
   req.setTimeout(Math.max(timeoutMs,5000));response.setEncoding('utf8');
-  let pendingLine='',event='',data=[],size=0;
+  let fragments=[],event='',data=[],size=0;
   for await(const chunk of response){
-   await onTick?.();pendingLine+=chunk;
-   if(Buffer.byteLength(pendingLine)+size>32*1024*1024)throw new CliError('RESPONSE_TOO_LARGE','Task event exceeds 32 MB.');
-   let end;
-   while((end=pendingLine.indexOf('\n'))!==-1){
-    const line=pendingLine.slice(0,end).replace(/\r$/,'');pendingLine=pendingLine.slice(end+1);
+   await onTick?.();
+   // Large log records span many TLS chunks. Count each byte once and join
+   // fragments only after a complete SSE line arrives.
+   let start=0;
+   while(start<chunk.length){
+    const end=chunk.indexOf('\n',start);
+    const part=chunk.slice(start,end<0?undefined:end);
+    size+=Buffer.byteLength(part)+(end<0?0:1);
+    if(size>32*1024*1024)throw new CliError('RESPONSE_TOO_LARGE','Event exceeds 32 MiB.');
+    fragments.push(part);
+    if(end<0)break;
+    const line=fragments.join('').replace(/\r$/,'');
+    fragments=[];
+    start=end+1;
     if(line===''){
      if(data.length){
       let value;try{value=JSON.parse(data.join('\n'));}catch{throw new CliError('INVALID_RESPONSE','Server returned an invalid task event.');}
       if(normalizeDeviceId(value.deviceId)!==normalizeDeviceId(device.deviceId))throw new CliError('DEVICE_ID_MISMATCH','Task event device ID differs from the paired device.');
       if(event==='error')throw Object.assign(new CliError(value.error?.code||'EVENT_STREAM_FAILED',value.error?.message||'Task event stream failed.'),{envelope:value});
+      if(query&&(event!=='log'||typeof value.data?.kind!=='string'))throw new CliError('INVALID_RESPONSE','Invalid log event.');
       if(event==='task'){
        const task=value.data?.task||value.data;
        if((task?.id||task?.taskId)!==id||typeof task.status!=='string')throw new CliError('INVALID_RESPONSE','Task event identity or status is invalid.');
@@ -152,11 +172,11 @@ async function consumeTaskEvents(device,id,{stdoutOffset,timeoutMs=10000,signal,
      }
      event='';data=[];size=0;
     }else if(line.startsWith('event:'))event=line.slice(6).replace(/^ /,'');
-    else if(line.startsWith('data:')){const value=line.slice(5).replace(/^ /,'');data.push(value);size+=Buffer.byteLength(value)+1;}
+    else if(line.startsWith('data:')){const value=line.slice(5).replace(/^ /,'');data.push(value);}
    }
   }
-  throw new CliError('ECONNRESET','Task event stream ended before task completion.');
+  throw new CliError('ECONNRESET',query?'Log subscription ended unexpectedly.':'Task event stream ended before task completion.');
  }catch(error){if(signal?.aborted)throw signal.reason;throw error;}
  finally{req?.destroy();}
 }
-module.exports={CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,isTransient:error=>transient.has(error.code)};
+module.exports={CliError,normalizeFingerprint,discoverFingerprint,openRequest,receiveResponse,responseJson,api,setSession,ensureEnabled,discoverServer,withTransport,supportsTaskEvents,consumeTaskEvents,consumeLogEvents,isTransient:error=>transient.has(error.code)};

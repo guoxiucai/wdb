@@ -55,9 +55,15 @@ Flutter 应用使用 `wdb flutter info|isolates|observe|tree|find|properties|wai
 
 `task list` 正常返回完整任务。若结果将超过 v1 JSON 容量，新服务端在 `data` 和各行标记 `detailsOmitted: true`，保留任务 ID 和状态。用 `task get <id>` 按需获取详情。如果摘要也超过上限，则返回 `RESPONSE_TOO_LARGE`。
 
+历史较多时用 `wdb task list --limit 50 --json`，按受理顺序从新到旧返回摘要。下一页用 `wdb task list --limit 50 --cursor <上页的nextCursor> --json`，直到 `data.nextCursor` 为 `null`。每页 1 至 200 条，摘要合计最多 1 MiB，可能提前分页。翻页时新增任务只在重新查询第一页时可见，已清理的任务会跳过。服务重启后请从第一页重新查询。旧服务返回 `FEATURE_UNAVAILABLE` 时去掉分页选项。
+
+排队中的任务仍为 `accepted`，等待时间计入服务端超时。输入、窗口操作和应用界面动作冲突时立即返回 `RESOURCE_LIMIT`，不会延后点击。重新观察界面再决定下一步。取消和心跳可直接请求，停止录屏有独立执行名额。
+
 批处理 shell 的 stdout 和 stderr 共用服务端 `maxOutputBytes` 额度，默认 1 MiB。实时输出与终态保留同一段完整 UTF-8 前缀，超过额度时 `truncated` 为 true。大型结构化查询遇到 `STRUCTURED_OUTPUT_TRUNCATED` 时，缩小只读查询的范围或深度。有副作用的动作先核对结果。
 
-默认提交任务后等待至结束，`--detach` 在接受任务后返回任务 ID。`--timeout <毫秒>` 设置服务端执行超时；`--wait-timeout <毫秒>` 只限制客户端等待。超时或连接错误不能证明操作没有发生，应查询任务或重新观察界面，禁止盲目重复点击、安装、触摸回放。
+默认提交任务后等待至结束，`--detach` 在接受任务后返回任务 ID。`--timeout <毫秒>` 设置服务端超时（含排队）；`--wait-timeout <毫秒>` 只限制客户端等待。超时或连接错误不能证明操作没有发生，应查询任务或重新观察界面，禁止盲目重复点击、安装、触摸回放。
+
+[任务及日志协议](TASKS-AND-LOGS.md) 说明能力协商和资源上限。[Mac 交接清单](MACOS-CLI-DEVELOPMENT.md) 包含新旧版本组合。
 
 Windows 和 macOS 旧版 CLI 沿用 v1 请求、SSE 字节偏移和 WSS 握手，无需新参数。Mac 实机交接时，分别用旧、新 CLI 对同一台测试服务检查大列表转摘要、按 ID 取回中文输出、断线后查询和双向 TCP 半关闭，记录两端构建 SHA。只在本机回环验证的结果不能代替跨机验收。
 
@@ -161,7 +167,9 @@ UI 操作用 `ui.find` / `ui.tree` 返回的完整 `reference` 对象。保存 J
 
 `app list` 合并机器与当前登录用户的卸载注册表，结果标明 `scope`。机器范围部署显式使用 `--admin`；按用户安装/卸载使用 `--scope user`，由桌面助手以登录用户身份执行，不同时指定 `--admin`。卸载仍须提供查询所得完整 `id`、明确的卸载程序路径与参数。不能因SYSTEM账户看不到用户注册表就认为应用未安装。
 
-日志订阅由 CLI 每秒查询，Ctrl+C、客户端断开或网络失败后结束；重连后重新订阅，可用时间范围补查。文件订阅返回 `content`、`truncated`、`rotated` 事件；增长超过单次读取窗口会显式报告 `gap`，用 `--limitBytes` 扩大窗口或拉取原始日志补查。事件订阅按 RecordId 和时间去重，有下一页时返回 `page_available`，用 `--offset` 查询或缩小时间范围。轮询不等于无损事件流；高写入速率下应拉取文件或按时间分页补查。
+新服务支持 `logFollow` 时，`logs file|events --follow` 使用一次 HTTPS SSE 订阅，旧服务自动回退到任务轮询。`--poll-ms` 控制读取间隔（默认 1000，最小 100 毫秒），`--duration` 限制跟踪毫秒数。Ctrl+C、主动断开或网络失败后结束。网络恢复后手动订阅，按时间或从原文件补查。
+
+文件首次读取末尾窗口（默认 64 KiB，`--limitBytes` 最大 4 MiB），之后按字节偏移发送 `content`，自动识别 UTF-16LE BOM，跨次写入的不完整字符等待下一次补齐。轮换和缩短触发 `rotated` 和 `truncated`。事件日志按 RecordId 增量查询，`--offset` 只用于首批历史。见到 `page_available` 可用 `--offset` 补查，见到 `gap` 应核对原始记录。两次采样之间同一文件先截断再增长到原大小或更大时可能漏报。
 
 所有服务端操作都可通过 `wdb call <op> --args-file <文件> --json` 调用，不需要绕过 CLI。安装器的静默参数必须来自用户或应用配置，不推测通用 EXE 参数。应用部署、日志、录屏具体参数以服务端能力输出和项目实现文档为准。
 

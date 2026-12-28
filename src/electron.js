@@ -5,7 +5,7 @@ const {fail}=require('./common');
 const {runCdp}=require('./electron-cdp');
 const {targets,endpointUrl}=require('./cdp');
 const SAFE_CDP=new Set(['CDP_UNAVAILABLE','CDP_TARGET_NOT_FOUND','CONTROL_NOT_FOUND']);
-const SAFE_UIA=new Set(['CONTROL_NOT_FOUND','STALE_CONTROL','PATTERN_UNAVAILABLE']);
+const {desktopAction,SAFE_UIA}=require('./desktop-action');
 const errorInfo=e=>({code:e.code||'ELECTRON_ERROR',message:e.message,details:e.details,artifacts:e.artifacts||[]});
 function winArg(value){return '"'+String(value).replace(/(\\*)"/g,'$1$1\\"').replace(/(\\+)$/,'$1$1')+'"';}
 async function checkPort(port){const probe=net.createServer();await new Promise((resolve,reject)=>{probe.once('error',()=>reject(fail('CDP_PORT_IN_USE','Choose an unused CDP port')));probe.listen(port,'127.0.0.1',resolve);});await new Promise(resolve=>probe.close(resolve));}
@@ -38,22 +38,7 @@ async function executeElectron(operation,args,ctx,{native,cdp=runCdp}={}){
   const attempts=[];const candidates=backend==='auto'?['cdp',...(args.reference||args.window?['uia']:[]),...(args.visual?['visual']:[])]:[backend];
   for(const current of candidates){
     try{
-      let data;
-      if(current==='cdp')data=await cdp('action',args,ctx);
-      else if(current==='uia'){
-        let reference=args.reference;
-        if(!reference){if(!args.window)throw fail('INVALID_ARGUMENT','UIA requires window or reference');const found=await native('ui.find',{window:args.window,...(args.name!==undefined?{name:args.name}:{}),...(args.automationId?{automationId:args.automationId}:{}),...(args.controlType?{controlType:args.controlType}:{})},ctx);if(!found.count)throw fail('CONTROL_NOT_FOUND','No matching UIA control');if(found.count!==1)throw fail('AMBIGUOUS_CONTROL','Multiple UIA controls; refine query');reference=found.controls[0].reference;}
-        const action=({click:'invoke',fill:'value'})[args.action]||args.action||'invoke';
-        try{data=await native('ui.action',{reference,method:'uia',action,value:args.text??args.value},ctx);}catch(e){if(SAFE_UIA.has(e.code))throw e;throw Object.assign(fail('ACTION_OUTCOME_UNKNOWN','UIA action may have executed; observe before retrying. '+e.message),{details:{cause:e.code},artifacts:e.artifacts});}
-        data={...data,backend:'uia',needsObservation:true};
-      }else{
-        const point=args.visual||args;if(!args.window||!point.layoutId||!Number.isFinite(point.x)||!Number.isFinite(point.y))throw fail('INVALID_ARGUMENT','Visual action needs window, observed x/y and layoutId');
-        if(args.action&&args.action!=='click')throw fail('INVALID_ARGUMENT','Visual action supports click; use wdb key/text/touch for other physical input');
-        await native('windows.action',{window:args.window,action:'focus',layoutId:point.layoutId},ctx);
-        const hit=await native('windows.hitTest',{x:point.x,y:point.y,layoutId:point.layoutId},ctx);if(hit.root.window!==args.window)throw fail('VISUAL_TARGET_MISMATCH','Point belongs to another window; observe again');
-        try{data=await native('input.mouse',{action:'click',x:point.x,y:point.y,layoutId:point.layoutId},ctx);}catch(e){throw Object.assign(fail('ACTION_OUTCOME_UNKNOWN','Visual input may have executed; observe before retrying. '+e.message),{artifacts:e.artifacts,details:{cause:e.code}});}
-        data={...data,backend:'visual',coordinateSpace:'virtual-desktop-physical',needsObservation:true};
-      }
+      const data=current==='cdp'?await cdp('action',args,ctx):await desktopAction(current,args,(op,values)=>native(op,values,ctx));
       return {...data,attempts:[...attempts,{backend:current,status:'executed'}],artifacts:[...attempts.flatMap(a=>a.error?.artifacts||[]),...(data.artifacts||[])]};
     }catch(e){
       attempts.push({backend:current,status:'failed',error:errorInfo(e)});
